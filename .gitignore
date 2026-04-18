@@ -1,0 +1,16 @@
+venv/
+.venv/
+data/
+runs/
+.vscode/
+
+# Python cruft
+*.pyc
+**/__pycache__/
+
+# Large / generated artifacts
+*.mp4
+*.png
+**/*.npy
+**/*.txt
+src/data_gen/contact/*
