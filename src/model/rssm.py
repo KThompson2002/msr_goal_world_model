@@ -188,6 +188,7 @@ class RSSME2C(nn.Module):
 
             mu_posts.append(mu_q[:, -1])
             log_var_posts.append(log_var_q[:, -1])
+            z = zs[:, -1] # sometimes you get better results by commenting this out
 
         outputs = {
             "x_recon": x_recon,
