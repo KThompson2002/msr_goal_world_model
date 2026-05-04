@@ -15,7 +15,7 @@ import torch
 
 # Maps config-level policy tags to the objective label used in run/save paths.
 # Keep these strings stable; downstream analysis scripts parse them.
-_POLICY_TO_OBJECTIVE = {'eig': 'pixel', 'maxdyn': 'dynamics', 'random': 'random'}
+_POLICY_TO_OBJECTIVE = {'eig': 'pixel', 'maxdyn': 'dynamics', 'random': 'random', 'pixel': 'pixel_new'}
 
 
 def build_run_path(config, config_name, runs_root):

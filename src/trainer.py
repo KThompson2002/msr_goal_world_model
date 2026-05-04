@@ -580,7 +580,12 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
                     log_var_q = log_var_post
 
                     # expected information gain - KL(q || p)
-                    total_kl += self._kl_diag_gaussian(mu_post, log_var_post, mu_p, log_var_p) # .mean(dim=-1)
+                    if self.obj_fun == 'pixel':
+                        total_kl += self._kl_diag_gaussian(mu_post, log_var_post, mu_q, log_var_q) # .mean(dim=-1)
+                    elif self.obj_fun == 'informative':
+                        total_kl += self._kl_diag_gaussian(mu_post, log_var_post, mu_p, log_var_p) # .mean(dim=-1)
+                    else:
+                        raise NotImplementedError(f"Objective function {self.obj_fun} not supported!")
                     # KLD over t0 z, instead of t_prev
                     # total_kl += self._kl_diag_gaussian(mu_q, log_var_q, mu_p, log_var_p).mean(dim=-1)
                     # total_kl += self._kl_diag_gaussian(mu_post, log_var_post, mu_q, log_var_q).mean(dim=-1)
