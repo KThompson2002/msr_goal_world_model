@@ -4,6 +4,8 @@ visualization/video rendering.
 
 Authors: Jared Berry, Ayush Gaggar
 """
+import time
+
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
@@ -93,6 +95,8 @@ class Plotter():
 
     def save(self, run_path, timestamp=None):
         """Save live training plot."""
+        if self.plot_history is None:
+            return
         self.plot()
         fig_name = 'loss_fig.png'
         try:
@@ -145,7 +149,8 @@ class Evaluator():
             env_reset_seed = np.random.randint(0, 1e2)
 
         model.eval()
-        obs, _ = env.reset(seed=env_reset_seed)
+        # obs, _ = env.reset(seed=env_reset_seed)
+        obs, _ = env.reset()
         frame_buffer = []
         true_frames = []
         recon_frames = []
@@ -153,8 +158,8 @@ class Evaluator():
         plan_obj_vals = []
         env_rew = []
 
-        mj_data = env.unwrapped.data
-        robot_geom, obj_geom = get_mujoco_geom_keys_index(self.dataset_name)
+        # mj_data = env.unwrapped.data
+        # robot_geom, obj_geom = get_mujoco_geom_keys_index(self.dataset_name)
 
         # Prime buffer with the first observation
         first_render_raw = env.render()
@@ -182,15 +187,22 @@ class Evaluator():
             env_act = action_seq.cpu().detach().numpy()[0]
 
             # Step env (possibly with meta_ts sub-steps for Meta-World)
-            for _ in range(trainer.meta_ts):
-                obs, rew, done, trunc, _ = env.step(env_act)
-                if trunc:
-                    print("forced to reset", step_idx)
-                    _, _ = env.reset(seed=env_reset_seed + step_idx + 1)
-            contact = int(is_robot_contact_geometry(mj_data, robot_geom, obj_geom))
-            saved_state[step_idx] = torch.as_tensor([*obs[0:7], rew, *env_act, contact], device='cpu')
+            # for _ in range(trainer.meta_ts):
+            #     obs, rew, done, trunc, _ = env.step(env_act)
+            #     if trunc:
+            #         print("forced to reset", step_idx)
+            #         _, _ = env.reset(seed=env_reset_seed + step_idx + 1)
+            # contact = int(is_robot_contact_geometry(mj_data, robot_geom, obj_geom))
+            # saved_state[step_idx] = torch.as_tensor([*obs[0:7], rew, *env_act, contact], device='cpu')
+            # env_rew.append(rew)
+
+            # Hardware step env
+            obs, rew, done, trunc, _ = env.step(env_act)
+            time.sleep(1.0 / env.control_freq)
             env_rew.append(rew)
+            
             next_render_raw = env.render()
+
 
             # Model rollout over the planned action sequence
             with torch.no_grad():

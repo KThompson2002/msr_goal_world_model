@@ -25,7 +25,7 @@ train:
   dataset: drawer_gripper_2k
   batch_size: 128
   num_epochs: 150
-  device: cuda:2
+  device: cuda:0
   render: false
   save: true
   eval: true

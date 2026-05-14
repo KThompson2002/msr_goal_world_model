@@ -479,8 +479,8 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
             print("Only 'zero' and 'random' init_control methods are currently supported. Defaulting to 'random'.")
             self.init_control = torch.stack([torch.from_numpy(self.env.action_space.sample()).to(self.device) for _ in range(self.plan_horizon)], dim=0)
         elif cfg_val == 'random':
-            # self.init_control = torch.stack([torch.from_numpy(self.env.action_space.sample()).to(self.device) for _ in range(self.plan_horizon)], dim=0)
-            self.init_control = torch.stack([torch.from_numpy(np.array([0.04, 0.04, 0.0, 0.0])).to(self.device, torch.float32) for _ in range(self.plan_horizon)], dim=0)
+            self.init_control = torch.stack([torch.from_numpy(self.env.action_space.sample()).to(self.device, torch.float32) for _ in range(self.plan_horizon)], dim=0)
+            # self.init_control = torch.stack([torch.from_numpy(np.array([0.04, 0.04, 0.0, 0.0])).to(self.device, torch.float32) for _ in range(self.plan_horizon)], dim=0)
             # if self.env_name in meta_world_envs:
             #     # Scale to reasonable range for Meta-World envs
             #     self.init_control *= 2.0
@@ -726,6 +726,11 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
                 idx += 1
         self.model.train()
 
+import rclpy
+from std_msgs.msg import String
+from wx200_motion.hardware_env import HardwareEnv
+import matplotlib.pyplot as plt
+import cv2
 
 class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
     """
@@ -733,25 +738,33 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
     by maximizing expected information gain over candidate action sequences.
     """
     def __init__(self, dataset, model, config, device):
+        
         # super().__init__(dataset, model, config, device)
         ClosedLoopRandomTrainer.__init__(self, dataset, model, config, device)
         # Override environment with real hardware
-        rospy.Subscriber("/bobcat/reset", ros_string, self.test_reset_cb)
-        self.env = HardwareEnv(
-            frame_width=config['vae']['in_image_shape'][1],
-            frame_height=config['vae']['in_image_shape'][2]
-        )
+        # rospy.Subscriber("/bobcat/reset", ros_string, self.test_reset_cb) # Needs ROS 2 Update
+        # self.env = HardwareEnv(
+        #     frame_width=config['vae']['in_image_shape'][1],
+        #     frame_height=config['vae']['in_image_shape'][2]
+        # )
+        self.stop_requested = False
+        # if not rclpy.ok():
+        #     rclpy.init()
+        rclpy.init()
+        self.env = HardwareEnv()
+        self.env.create_subscription(String, '/wx200/reset', self.test_reset_cb, 10)
         self.start_now = False
         tic = time.time()
-        while not self.start_now and not rospy.is_shutdown():
-            rospy.loginfo_once("Waiting for hardware environment to be ready...")
-            rospy.sleep(1.0)
+        while not self.start_now and rclpy.ok():
+            rclpy.spin_once(self.env, timeout_sec=1.0)
+            self.env.get_logger().info("Waiting for hardware environment to be ready...")
+            time.sleep(1.0)
             toc = time.time()
             if toc - tic > 5:
                 print("I'm guessing we're at reset already...")
                 self.start_now = True
 
-        # Re-init CEM Planning after env is set
+        # Re-env is set
         self.closed_cfg = config.get('closed_loop', {})
         self.uses_rssm = hasattr(self.model, 'rssm_step') and hasattr(self.model, 'post')
         self.epochs_warmup = config['closed_loop'].get('epochs_warmup', 3)
@@ -789,7 +802,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                     print("Stop requested, ending training loop.")
                     break
                 self.collect_rollouts(-1)"""
-            if len(self._prepop_prev) > 0 or rospy.is_shutdown() or self.stop_requested:
+            if len(self._prepop_prev) > 0 or not rclpy.ok() or self.stop_requested:
                 run_path = self.config['run_path']
                 run_path = Path(run_path) if not isinstance(run_path, Path) else run_path
                 out_dir = run_path
@@ -855,29 +868,33 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         self._init_cem_mu_sig()
         mu = self.init_control.clone()
         sigma = self.sigma.clone()
-        while idx < self.num_rollout_steps and not self.stop_requested and not rospy.is_shutdown():
+        while idx < self.num_rollout_steps and not self.stop_requested and rclpy.ok():
             
             # Get current frame from robot
             curr_img = self.env.render()  # Returns (C, H, W)
             if curr_img is None:
-                rospy.logwarn("Failed to get image from robot")
+                self.env.get_logger().warn("Failed to get image from robot")
                 continue
             
             if len(frame_buffer) == 0 and epoch > self.epochs_warmup:
                 for _ in range(self.past_length):
-                    frame_buffer.append(self.env.render().to(torch.float32))
+                    # frame_buffer.append(self.env.render().to(torch.float32))
+                    frame_buffer.append(process_image(self.env.render(),
+                                                      self.evaluator.dataset_name).permute(2, 0, 1))
 
             # Select action: random during warmup, informative after
             tic = time.time()
+            # Changing epoch == self.epoch_warmup to epoch <= self.epoch_warmup
             if epoch == self.epochs_warmup or len(frame_buffer) < self.past_length:
                 if epoch > self.epochs_warmup:
                     print(f'Initializing with random actions.')
                 else:
-                    rospy.loginfo_once(f'Using random action selection for warmup epoch {epoch}. \n')
+                    self.env.get_logger().info(f'Using random action selection for warmup epoch {epoch}. \n')
                 act = torch.from_numpy(self.env.action_space.sample()).to(self.device)
             else:
-                rospy.loginfo_once(f'Switching to informative action selection. \n')
-                act, cost = self._select_information_action(frame_buffer)
+                self.env.get_logger().info(f'Switching to informative action selection. \n')
+                act, cost, sigma = self._select_information_action(frame_buffer)
+                act = act[0]
                 if idx == 0:
                     tic2 = time.time()
                     print(f"CEM planning took {(tic2 - tic):.3f}s per action")
@@ -885,6 +902,11 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
             # Send action to robot
             env_act = act.cpu().detach().numpy()
             self.env.step(env_act)
+            # action = self.env.action_space.low.shape[0]
+            # env_act = act.cpu().detach().numpy()[:action]
+            # if act.shape[-1] < self.model.control_size:
+            #     pad = torch.zeros(self.model.control_size - act.shape[-1], device=act.device)
+            #     act = torch.cat([act, pad])
             act_buffer.append(act)
 
             # Small delay for robot to execute
@@ -892,14 +914,15 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
             # Get next frame
             next_img = self.env.render()
             if next_img is None:
-                rospy.logwarn("Failed to get next image from robot")
+                self.env.get_logger().warn("Failed to get next image from robot")
                 continue
             
             # Slide buffer
             if len(frame_buffer) == self.past_length + self.pred_length:
                 frame_buffer.pop(0)
                 act_buffer.pop(0)
-            frame_buffer.append(next_img.to(torch.float32))
+            # frame_buffer.append(next_img.to(torch.float32))
+            frame_buffer.append(process_image(next_img, self.evaluator.dataset_name).permute(2, 0, 1))
 
             # Add sample to replay buffer
             if len(frame_buffer) == self.past_length + self.pred_length:
@@ -950,7 +973,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         total_model_loss = 0.0
         scaler = torch.cuda.amp.GradScaler()
         for i in range(self.num_batches):
-            if self.stop_requested or rospy.is_shutdown():
+            if self.stop_requested or not rclpy.ok():
                 print("Stop requested, ending training loop.")
                 break
             # Unload batch
@@ -989,7 +1012,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         ax[0].set_title("Model Prediction")
         ax[1].set_title("Ground Truth")
         ax[1].imshow(cv2.cvtColor(train_return['x_next'][0,-1].permute(1,2,0).cpu().numpy(), cv2.COLOR_BGR2RGB))
-        plt.savefig("/home/ayush/Desktop/sawyer_moveit_ws/src/E2C/runs/hardware/train_pred.png")
+        plt.savefig("/home/kyle-thompson/FinalProject/ws/src/runs/hardware/train_pred.png")
 
         return avg_model_loss
     
@@ -997,11 +1020,11 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         try: 
             model_loss = 0.0
             pbar = tqdm(range(self.num_epochs), desc="Training")
-            if self.stop_requested or rospy.is_shutdown():
+            if self.stop_requested or not rclpy.ok():
                 print("Stop requested, ending learning loop.")
                 return
             for epoch in range(self.num_epochs):
-                if self.stop_requested or rospy.is_shutdown():
+                if self.stop_requested or not rclpy.ok():
                     print("Stop requested, ending learning loop.")
                     break
                 self.curr_epoch = epoch
@@ -1020,7 +1043,8 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                 if (epoch+1) % 10 == 0:
                     # show model video every 10 epochs
                     self.model.eval()
-                    if self.config['train']['eval']: self.evaluate(self.config['run_path'], max_steps=self.eval_num_rollout_steps)
+                    # if self.config['train']['eval']: self.evaluate(self.config['run_path'], max_steps=self.eval_num_rollout_steps)
+                    if self.config['train']['eval']: self.evaluate(self.config['run_path'])
                     self.model.train()
                 self.plotter.save(self.config['run_path'])
                 

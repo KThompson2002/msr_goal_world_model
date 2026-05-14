@@ -139,7 +139,9 @@ def main():
     config['vae']['in_image_shape'] = dataset.in_img_shape
     num_out_channels = config['vae']['in_image_shape'][0] // config['trans']['past_length']
     config['vae']['out_image_shape'] = (num_out_channels, *config['vae']['in_image_shape'][1:])
-    config['trans']['control_size'] = dataset.U.shape[-1]
+    # config['trans']['control_size'] = dataset.U.shape[-1]
+    if 'control_size' not in config['trans']:
+        config['trans']['control_size'] = dataset.U.shape[-1]
 
     # Model (from scratch or checkpoint)
     model = _build_model(config, device)
