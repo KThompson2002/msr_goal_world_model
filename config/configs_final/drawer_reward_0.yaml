@@ -1,0 +1,57 @@
+# Config -- reward-guided CEM (model-based RL toward the object)
+seed: 0
+#
+# Encoder/Decoder
+vae:
+  enc_latent_size: 256
+  enc_kernel_size: 3
+  dec_kernel_size: 4
+  stride: 2
+  pad: 1
+# Loss hyperparams
+loss:
+  loss_type: rssm                   # Loss type: rssm | uncertainty
+  image_loss: mse                   # Image reconstruction loss: mse | nll
+  recon_mult: !!float 1e3           # Reconstruction loss multiplier
+  beta: !!float 1e-4                # Standard Gaussian KL multiplier
+  lambda: !!float 1e-3              # Transition KL multiplier
+  kld_anneal_mode: linear           # Beta annealing mode: const | linear
+  reward_mult: !!float 1.0          # Reward-prediction (MSE) loss multiplier
+# Transition model hyperparams
+trans:
+  stochastic_size: 16               # Stochastic state model latent dim
+  deterministic_size: 256           # Deterministic state model latent dim
+  past_length: 3                    # Length of image history passed into encoder
+  pred_length: 3                    # Length of image prediction horizon
+  alpha: !!float 2e-4               # Learning rate
+  weight_decay: !!float 1e-4        # Adam optimizer weight decay
+# Training settings
+train:
+  dataset: drawer_gripper_2k        # Which dataset to use for training (in data/)
+  batch_size: 128
+  num_epochs: 500
+  device: cuda:0                    # cpu | cuda:0 | cuda:1 | cuda:2
+  render: False                     # Live interactive training plot vs. save after training
+  save: True                        # Save final trained model and training plot
+  eval: True                        # Eval model performance immediately after training
+  plot_freq: 10000                  # Frequency to update the plot, in timesteps
+  train_ratio: 0.9                  # Ratio of dataset to use for training
+  load_path:                        # Path to load model from (resume / eval only)
+  eval_only: False                  # Whether to only eval the model without training
+# Policy settings for closed-loop training
+closed_loop:
+  closed_loop: True                 # Whether to use closed-loop training
+  policy: reward                    # Policy: random | maxdyn | eig | informative | pixel | reward
+  epochs_warmup: 5                  # Random-action epochs before reward-guided CEM kicks in
+                                    #   (lets the reward head train on real data first)
+  num_rollout_steps: 100            # Timesteps collected per rollout
+  plan_horizon: 12                  # CEM MPC planning horizon (steps of predicted reward summed)
+  num_batches: 100                  # Gradient updates per epoch
+  buffer_capacity: 2000             # Replay buffer capacity
+  samples: 100                      # Action sequences sampled per CEM iteration
+  elite_frac: 0.1                   # Fraction of sequences kept as CEM elites
+  iters: 4                          # CEM iterations
+  init_control: random              # Initial control sequence: zero | random | from_txt
+  sigma_init: 2.0                   # Initial stddev for sampling actions
+  sigma_min: 0.05                   # Minimum stddev for sampling actions
+  alpha: 0.5                        # Smoothing factor for updating action distribution

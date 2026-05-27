@@ -31,6 +31,7 @@ class RSSMLoss(nn.Module):
         self.free_nats = loss_params.get('free_nats', 0.0)
         self.anneal_mode = loss_params['kld_anneal_mode']
         self.image_loss = loss_params.get('image_loss', 'nll')
+        self.reward_mult = loss_params.get('reward_mult', 1.0)
 
     def kld_anneal(self, epoch):
         """Return the KL multiplier for the given epoch.
@@ -108,12 +109,21 @@ class RSSMLoss(nn.Module):
         kld = torch.clamp(kld, min=self.free_nats).mean()
         kld = self.kld_anneal(epoch) * kld
 
-        loss = recon + kld
+        # Reward-prediction term. Only active when a reward target is supplied
+        # (online closed-loop training); skipped during offline pretraining.
+        reward_loss = torch.zeros((), device=tr['x_pred'].device)
+        if tr.get('reward_pred') is not None and tr.get('rewards') is not None:
+            reward_loss = self.reward_mult * nn.functional.mse_loss(
+                tr['reward_pred'], tr['rewards'], reduction='mean'
+            )
+
+        loss = recon + kld + reward_loss
         if torch.isnan(loss):
             breakpoint()
 
         loss_return = {
             r"$x$ Reconstruction Loss": recon.detach().cpu().item(),
             "KLD": kld.detach().cpu().item(),
+            "Reward Loss": reward_loss.detach().cpu().item(),
         }
         return loss, loss_return

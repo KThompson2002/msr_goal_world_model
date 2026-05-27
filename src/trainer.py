@@ -299,6 +299,26 @@ class ClosedLoopRandomTrainer(BaseTrainer):
             (self.num_epochs * self.num_rollout_steps, num_states_to_save), device='cpu'
         )
 
+        # Running gripper->object distance for the approach-rate reward.
+        self._prev_dist = None
+
+    def _approach_reward(self, next_obs):
+        """Approach-rate reward (ṁ): positive when the gripper closes on the
+        target object between consecutive steps.
+
+        Uses the Meta-World obs layout (hand xyz = ``obs[0:3]``,
+        first-object xyz = ``obs[4:7]``). Returns ``0.0`` for non-Meta-World
+        envs (different obs layout) and for the first step of an episode.
+        """
+        if self.env_name not in meta_world_envs:
+            return 0.0
+        gripper = np.asarray(next_obs[0:3], dtype=np.float32)
+        obj = np.asarray(next_obs[4:7], dtype=np.float32)
+        dist = float(np.linalg.norm(gripper - obj))
+        reward = 0.0 if self._prev_dist is None else (self._prev_dist - dist)
+        self._prev_dist = dist
+        return reward
+
     def save(self, config_save, run_path):
         """Save model + config and any extra state tensors collected online."""
         super().save(config_save, run_path)
@@ -327,8 +347,10 @@ class ClosedLoopRandomTrainer(BaseTrainer):
         """
         self.model.eval()
         obs, _ = self.env.reset()
+        self._prev_dist = None
         frame_buffer = []
         act_buffer = []
+        rew_buffer = []
         idx = 0
 
         while idx < self.num_rollout_steps:
@@ -352,6 +374,7 @@ class ClosedLoopRandomTrainer(BaseTrainer):
             act_buffer.append(torch.from_numpy(act).to(self.device))
             for _ in range(self.meta_ts):
                 next_obs, rew, done, _, _ = self.env.step(env_act)
+            rew_buffer.append(self._approach_reward(next_obs))
             self.saved_state[epoch*self.num_rollout_steps + idx] = torch.as_tensor(
                 [*next_obs[0:7], rew, *env_act], device='cpu'
             )
@@ -360,6 +383,7 @@ class ClosedLoopRandomTrainer(BaseTrainer):
             if len(frame_buffer) == self.past_length + self.pred_length:
                 frame_buffer.pop(0)
                 act_buffer.pop(0)
+                rew_buffer.pop(0)
             next_image = process_image(self.env.render(), self.evaluator.dataset_name).permute(2, 0, 1)
             frame_buffer.append(next_image)
 
@@ -371,11 +395,15 @@ class ClosedLoopRandomTrainer(BaseTrainer):
                     )
                 else:
                     act_add = act_buffer[self.past_length-1:self.past_length-1+self.pred_length].unsqueeze(-1)
+                rew_add = torch.as_tensor(
+                    rew_buffer[self.past_length-1:self.past_length-1+self.pred_length],
+                    device=self.device, dtype=torch.float32,
+                )
 
                 self.replay_buffer.add(
                     img=torch.stack(frame_buffer[0:self.past_length], dim=0),
                     action=act_add,
-                    reward=rew,
+                    reward=rew_add,
                     next_img=torch.stack(frame_buffer[self.past_length:(self.past_length+self.pred_length)], dim=0),
                     done=done,
                 )
@@ -392,6 +420,7 @@ class ClosedLoopRandomTrainer(BaseTrainer):
             train_return = self.model(x, x_next, u)
             train_return['x'] = x
             train_return['x_next'] = x_next
+            train_return['rewards'] = r
 
             model_loss, loss_return = self.model_criterion(train_return, epoch)
             self.plotter.log(loss_return)
@@ -551,6 +580,13 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
                     h, z.unsqueeze(1), action
                     # h, zs, action
                 )
+                if self.obj_fun == 'reward':
+                    # Maximize cumulative predicted reward (approach rate toward
+                    # the object). Reuses ``total_kl`` purely as the objective
+                    # accumulator; CEM selects the highest-scoring sequences.
+                    total_kl += self.model.predict_reward(h, z_prior)
+                    z = z_prior
+                    continue
                 if self.obj_fun == 'maxdyn':
                     # Encourage dynamics change
                     # total_kl += self._kl_diag_gaussian(mu_p, log_var_p, mu_t0, log_var_t0).mean().item()
@@ -658,8 +694,10 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
         """
         self.model.eval()
         obs, _ = self.env.reset()
+        self._prev_dist = None
         frame_buffer = []
         act_buffer = []
+        rew_buffer = []
         idx = 0
 
         self._init_cem_mu_sig()
@@ -696,6 +734,7 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
             act_buffer.append(act)
             for _ in range(self.meta_ts):
                 next_obs, rew, done, _, _ = self.env.step(env_act)
+            rew_buffer.append(self._approach_reward(next_obs))
             self.saved_state[epoch*self.num_rollout_steps + idx] = torch.as_tensor(
                 [*next_obs[0:7], rew, *env_act], device='cpu'
             )
@@ -704,6 +743,7 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
             if len(frame_buffer) == self.past_length + self.pred_length:
                 frame_buffer.pop(0)
                 act_buffer.pop(0)
+                rew_buffer.pop(0)
             next_image = process_image(self.env.render(), self.evaluator.dataset_name).permute(2, 0, 1)
             frame_buffer.append(next_image)
 
@@ -715,11 +755,15 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
                     )
                 else:
                     act_add = act_buffer[self.past_length-1:self.past_length-1+self.pred_length].unsqueeze(-1)
+                rew_add = torch.as_tensor(
+                    rew_buffer[self.past_length-1:self.past_length-1+self.pred_length],
+                    device=self.device, dtype=torch.float32,
+                )
 
                 self.replay_buffer.add(
                     img=torch.stack(frame_buffer[0:self.past_length], dim=0),
                     action=act_add,
-                    reward=rew,
+                    reward=rew_add,
                     next_img=torch.stack(frame_buffer[self.past_length:(self.past_length+self.pred_length)], dim=0),
                     done=done,
                 )

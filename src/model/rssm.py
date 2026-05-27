@@ -84,6 +84,24 @@ class RSSME2C(nn.Module):
             nn.ReLU(),
             nn.Linear(64, 2 * self.stochastic_size),
         )
+        self.reward_head = nn.Sequential(               # Reward model r(h_t, z_t)
+            nn.Linear(self.deterministic_size + self.stochastic_size, 256),
+            nn.ReLU(),
+            nn.Linear(256, 1),
+        )
+
+    def predict_reward(self, h, z):
+        """Predict a scalar reward from the latent belief state.
+
+        Args:
+            h: Deterministic state ``[num_layers, B, deterministic_size]``.
+            z: Stochastic latent ``[B, stochastic_size]``.
+
+        Returns:
+            Reward estimate ``[B]``.
+        """
+        feat = torch.cat([h[-1], z], dim=-1)
+        return self.reward_head(feat).squeeze(-1)
 
     def reparameterize(self, mu, log_var):
         """Standard VAE reparameterization trick with std clamped for stability."""
@@ -163,6 +181,7 @@ class RSSME2C(nn.Module):
         mu_priors, log_var_priors = [], []
         mu_posts, log_var_posts = [], []
         x_preds = []
+        reward_preds = []
         if self.output_uncertainty:
             x_pred_uncerts = []
 
@@ -171,6 +190,7 @@ class RSSME2C(nn.Module):
             h, z_prior, mu_p, log_var_p = self.rssm_step(h, z.unsqueeze(1), u[:, t])
             mu_priors.append(mu_p)
             log_var_priors.append(log_var_p)
+            reward_preds.append(self.predict_reward(h, z_prior))
 
             if self.output_uncertainty:
                 x_pred, x_pred_uncert = self.decoder(z_prior)
@@ -193,6 +213,7 @@ class RSSME2C(nn.Module):
         outputs = {
             "x_recon": x_recon,
             "x_pred": torch.stack(x_preds, dim=1),
+            "reward_pred": torch.stack(reward_preds, dim=1),
             "mu_posts": torch.stack(mu_posts, dim=1),
             "log_var_posts": torch.stack(log_var_posts, dim=1),
             "mu_priors": torch.stack(mu_priors, dim=1),

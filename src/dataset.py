@@ -44,6 +44,13 @@ class E2CDataset(torch.utils.data.Dataset):
             self.past_length = 1
         self.pred_length = config['trans']['pred_length']
         self.U = data["actions"]
+        # Hardware actions are only (x, y); the dataset pads them out to a wider
+        # action vector with zeros for the unused dims (e.g. z, theta). Trim to
+        # the config's declared control_size so the rebuilt model matches the
+        # checkpoint it was trained on. No-op when the data already matches.
+        control_size = config['trans'].get('control_size')
+        if control_size is not None and self.U.shape[-1] > control_size:
+            self.U = self.U[..., :control_size]
 
     def __len__(self):
         return len(self.X)

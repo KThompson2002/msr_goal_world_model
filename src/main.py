@@ -84,7 +84,7 @@ def _build_trainer(dataset, model, config, device):
         policy_type = config['closed_loop'].get('policy', None)
         if policy_type == 'random':
             return ClosedLoopRandomTrainer(dataset, model, config, device)
-        if policy_type in ('informative', 'maxdyn', 'pixel', 'eig'):
+        if policy_type in ('informative', 'maxdyn', 'pixel', 'eig', 'reward'):
             return ClosedLoopInformativeTrainer(dataset, model, config, device)
         if policy_type == 'hardware':
             return ClosedLoopHardwareTrainer(dataset, model, config, device)
@@ -171,8 +171,9 @@ def main():
 
     if config['train'].get('eval_only', False):
         print('*** EVAL ONLY ***')
+        eval_steps = getattr(trainer, 'eval_num_rollout_steps', 100)
         saved_state = trainer.evaluator.visualize_planner(
-            trainer, config['run_path'], max_steps=100, closed_loop=True
+            trainer, config['run_path'], max_steps=eval_steps, closed_loop=True
         )
         torch.save(saved_state, config['run_path'] / 'eval_saved_state.pt')
         print('\n*** DONE ***')

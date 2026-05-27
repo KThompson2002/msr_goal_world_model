@@ -14,3 +14,5 @@ runs/
 **/*.npy
 **/*.txt
 src/data_gen/contact/*
+
+e2c.egg-info/
