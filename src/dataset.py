@@ -44,6 +44,9 @@ class E2CDataset(torch.utils.data.Dataset):
             self.past_length = 1
         self.pred_length = config['trans']['pred_length']
         self.U = data["actions"]
+        control_size = config['trans'].get('control_size')
+        if control_size is not None and self.U.shape[-1] > control_size:
+            self.U = self.U[..., :control_size]
 
     def __len__(self):
         return len(self.X)
