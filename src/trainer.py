@@ -469,6 +469,63 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
             device=self.device,
         )
 
+        # ---- Phase 2a: single-image goal-reaching reward (see GOAL_REACHING_DESIGN.md) ----
+        # All zero/None defaults preserve today's pure-exploration behaviour. Goal turns
+        # on only when both ``goal_image_path`` is set and ``goal_weight > 0``.
+        self.goal_weight = self.closed_cfg.get('goal_weight', 0.0)
+        self.goal_explore_epochs = self.closed_cfg.get('goal_explore_epochs', 0)
+        self.goal_anneal_epochs = max(1, self.closed_cfg.get('goal_anneal_epochs', 1))
+        self.goal_kl_clamp = self.closed_cfg.get('goal_kl_clamp', None)
+        self.normalize_objective = self.closed_cfg.get('normalize_objective', True)
+        self.current_epoch = 0
+        self.mu_goal = None
+        self.log_var_goal = None
+
+        goal_path = self.closed_cfg.get('goal_image_path', None)
+        if goal_path and self.goal_weight > 0 and self.uses_rssm:
+            self._load_goal_image(goal_path)
+
+    def _load_goal_image(self, goal_path):
+        """Encode a single goal image into a cached posterior (mu_g, log_var_g).
+
+        Uses the same ``process_image`` pipeline as ``collect_rollouts`` so the
+        goal lands in the same distribution as the frames it will be compared
+        against (the single biggest silent-bug risk here).
+        """
+        import imageio.v3 as iio
+        # Resolve relative paths against the project root for ergonomics.
+        goal_file = Path(goal_path)
+        if not goal_file.is_absolute():
+            goal_file = PROJECT_ROOT / goal_file
+        if not goal_file.exists():
+            raise FileNotFoundError(f"goal_image_path not found: {goal_file}")
+
+        raw = iio.imread(str(goal_file))                                    # H x W x 3 (uint8)
+        if raw.ndim == 3 and raw.shape[2] == 4:
+            raw = raw[..., :3]                                              # drop alpha if present
+        g = process_image(raw, self.evaluator.dataset_name).permute(2, 0, 1)  # [3, H, W]
+        with torch.no_grad():
+            mu_g, log_var_g, _ = self.model.encode_posterior(
+                g[None, None].to(self.device)                               # [1, 1, 3, H, W]
+            )
+        self.mu_goal = mu_g[:, -1].detach()                                 # [1, Z]
+        self.log_var_goal = log_var_g[:, -1].detach()                       # [1, Z]
+        print(f"[goal] loaded {goal_file.name}; encoded to latent of shape {tuple(self.mu_goal.shape)} "
+              f"(target beta={self.goal_weight}, explore_epochs={self.goal_explore_epochs}, "
+              f"anneal_epochs={self.goal_anneal_epochs})")
+
+    def beta_goal(self):
+        """Annealed goal weight. 0 before ``goal_explore_epochs``, then linearly
+        ramps to ``goal_weight`` over ``goal_anneal_epochs``.
+        Mirrors :meth:`RSSMLoss.kld_anneal`.
+        """
+        if self.mu_goal is None or self.goal_weight <= 0:
+            return 0.0
+        e = self.current_epoch - self.goal_explore_epochs
+        if e < 0:
+            return 0.0
+        return self.goal_weight * min(1.0, (e + 1) / self.goal_anneal_epochs)
+
     def _init_cem_mu_sig(self):
         """
         Initialize a Gaussian distribution over action sequences
@@ -532,6 +589,13 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
             else:
                 mu_q, log_var_q, zs = t0_dist
             total_kl = torch.zeros(B, device=self.device)
+            # Phase 2a goal-reaching term: accumulated only when a goal is loaded
+            # AND the anneal has started. Compared against the freshest belief in
+            # each branch (mu_p in 'maxdyn', mu_post otherwise) for direction
+            # consistency with the info-gain term it sits next to.
+            beta = self.beta_goal()
+            goal_active = beta > 0 and self.mu_goal is not None
+            total_goal = torch.zeros(B, device=self.device)
 
             h = torch.zeros(self.model.num_layers, B, self.model.deterministic_size, device=self.device)
             z = zs[:, -1] # take last timestep
@@ -555,6 +619,16 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
                     # Encourage dynamics change
                     # total_kl += self._kl_diag_gaussian(mu_p, log_var_p, mu_t0, log_var_t0).mean().item()
                     total_kl += self._kl_diag_gaussian(mu_p, log_var_p, mu_q, log_var_q) # .mean().item()
+                    # Goal term: KL(prior || goal). In maxdyn the prior IS the freshest belief.
+                    if goal_active:
+                        gkl = self._kl_diag_gaussian(
+                            mu_p, log_var_p,
+                            self.mu_goal.expand_as(mu_p),
+                            self.log_var_goal.expand_as(log_var_p),
+                        )
+                        if self.goal_kl_clamp is not None:
+                            gkl = gkl.clamp(max=self.goal_kl_clamp)
+                        total_goal += gkl
                     # compare with t0
                     mu_q = mu_p
                     log_var_q = log_var_p
@@ -583,6 +657,16 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
                         total_kl += self._kl_diag_gaussian(mu_post, log_var_post, mu_p, log_var_p) # .mean(dim=-1)
                     else:
                         raise NotImplementedError(f"Objective function {self.obj_fun} not supported!")
+                    # Goal term: KL(re-encoded post || goal). post is the freshest belief in this branch.
+                    if goal_active:
+                        gkl = self._kl_diag_gaussian(
+                            mu_post, log_var_post,
+                            self.mu_goal.expand_as(mu_post),
+                            self.log_var_goal.expand_as(log_var_post),
+                        )
+                        if self.goal_kl_clamp is not None:
+                            gkl = gkl.clamp(max=self.goal_kl_clamp)
+                        total_goal += gkl
                     # to compare over t0, comment this out
                     mu_q = mu_post
                     log_var_q = log_var_post
@@ -590,7 +674,19 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
                     # total_kl += self._kl_diag_gaussian(mu_q, log_var_q, mu_p, log_var_p).mean(dim=-1)
                     # total_kl += self._kl_diag_gaussian(mu_post, log_var_post, mu_q, log_var_q).mean(dim=-1)
 
-            return total_kl / T # Average info gain per step
+            info = total_kl / T  # Average info gain per step (per-candidate, shape [B])
+            if not goal_active:
+                return info
+
+            # Combine info-gain (maximise) and goal distance (minimise) on a common
+            # z-scored scale so beta is a dimensionless mixing weight. Affine
+            # normalisation does not change either term's standalone ordering but
+            # *does* change their trade-off when summed -- which is the point.
+            goal = total_goal / T
+            if self.normalize_objective:
+                info = (info - info.mean()) / (info.std() + 1e-6)
+                goal = (goal - goal.mean()) / (goal.std() + 1e-6)
+            return info - beta * goal
 
     def _sample_cem(self, frame_buffer, mu=None, sigma=None):
         # Initialize CEM distribution
@@ -661,6 +757,7 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
         frame_buffer = []
         act_buffer = []
         idx = 0
+        self.current_epoch = epoch  # read by beta_goal() inside rollout_info_gain_decoded_batch
 
         self._init_cem_mu_sig()
         mu = self.init_control.clone()
@@ -862,6 +959,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         act_buffer = []
         idx = 0
         ctrl_freq = []
+        self.current_epoch = epoch  # read by beta_goal() inside rollout_info_gain_decoded_batch
         if epoch == self.epochs_warmup:
             print("Random actions for warmup...")
 
