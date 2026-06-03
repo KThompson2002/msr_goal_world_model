@@ -15,6 +15,11 @@ Usage
     python -m src.data_gen.make_goal_image --env door --camera corner3 \
         --out goals/door_open.png
 
+    # dump a subsampled sequence of the door opening + a labeled contact sheet
+    # so you can eyeball them and pick which frame to use as the goal:
+    python -m src.data_gen.make_goal_image --env door --camera gripperPOV \
+        --frames-dir goals/door_seq --frames-stride 5
+
     # also capture the full successful trajectory as a video for Phase 2b
     python -m src.data_gen.make_goal_image --env door --camera corner3 \
         --out goals/door_open.png --save-video goals/door_open.mp4
@@ -80,6 +85,54 @@ def rollout_to_success(env, policy, max_steps: int = 500):
     return frames, success_step
 
 
+def save_frame_sequence(frames, frames_dir, stride, success_step):
+    """Dump a subsampled sequence of the trajectory as individual PNGs plus a
+    labeled contact sheet, so the user can browse the door opening and pick the
+    step they want to use as the goal.
+
+    Every ``stride``-th frame is saved as ``frame_<step>.png`` (step indices the
+    same ones printed on the contact sheet), and the success frame is always
+    included. Then a single ``contact_sheet.png`` tiles them with step labels.
+    """
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+
+    frames_dir = Path(frames_dir)
+    if not frames_dir.is_absolute():
+        frames_dir = PROJECT_ROOT / frames_dir
+    frames_dir.mkdir(parents=True, exist_ok=True)
+
+    idxs = list(range(0, len(frames), max(1, stride)))
+    if success_step is not None and success_step not in idxs:
+        idxs.append(success_step)
+    idxs = sorted(set(idxs))
+
+    for i in idxs:
+        iio.imwrite(str(frames_dir / f'frame_{i}.png'), frames[i])
+
+    # Contact sheet: up to 5 per row, each titled with its step index.
+    n = len(idxs)
+    cols = min(5, n)
+    rows = (n + cols - 1) // cols
+    fig, ax = plt.subplots(rows, cols, figsize=(3 * cols, 3 * rows), squeeze=False)
+    for k, i in enumerate(idxs):
+        a = ax[k // cols][k % cols]
+        a.imshow(frames[i])
+        tag = f'step {i}' + ('  (success)' if i == success_step else '')
+        a.set_title(tag, fontsize=9)
+        a.axis('off')
+    for k in range(n, rows * cols):  # blank any unused cells
+        ax[k // cols][k % cols].axis('off')
+    fig.tight_layout()
+    sheet = frames_dir / 'contact_sheet.png'
+    fig.savefig(str(sheet), dpi=110)
+    plt.close(fig)
+    print(f"[make-goal] wrote {n} frames + {sheet.name} to {frames_dir}")
+    print(f"[make-goal] pick one and point goal_image_path at "
+          f"{frames_dir}/frame_<step>.png")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--env', required=True, choices=sorted(meta_world_envs),
@@ -87,13 +140,22 @@ def main():
     p.add_argument('--camera', default='corner3', choices=['corner3', 'gripperPOV'],
                    help="Match the dataset: 'isom' datasets use corner3, "
                         "'gripper' datasets use gripperPOV.")
-    p.add_argument('--out', required=True, help='Output PNG path (relative to project root if not absolute).')
+    p.add_argument('--out', default=None,
+                   help='Output PNG path for the success frame (relative to project '
+                        'root if not absolute). Optional if --frames-dir is given.')
+    p.add_argument('--frames-dir', default=None,
+                   help='Dump a subsampled sequence of the trajectory here (individual '
+                        'PNGs + a labeled contact_sheet.png) so you can pick a goal frame.')
+    p.add_argument('--frames-stride', type=int, default=5,
+                   help='Save every Nth frame into --frames-dir (default 5).')
     p.add_argument('--save-video', default=None,
                    help='Optional: also save full success trajectory as .mp4 (for Phase 2b).')
     p.add_argument('--max-steps', type=int, default=500)
     p.add_argument('--seed', type=int, default=0,
                    help='Env seed (changes object positions; same seed gives reproducible goal frame).')
     args = p.parse_args()
+    if args.out is None and args.frames_dir is None:
+        p.error('pass at least one of --out (single goal frame) or --frames-dir (sequence to pick from).')
 
     env_id = name_to_env[args.env]
     print(f"[make-goal] env={args.env} -> {env_id} | camera={args.camera}")
@@ -116,12 +178,16 @@ def main():
         print(f"[make-goal] success at step {success_step}; saving that frame.")
         goal_frame = frames[success_step]
 
-    out = Path(args.out)
-    if not out.is_absolute():
-        out = PROJECT_ROOT / out
-    out.parent.mkdir(parents=True, exist_ok=True)
-    iio.imwrite(str(out), goal_frame)
-    print(f"[make-goal] wrote {out}  ({goal_frame.shape[1]}x{goal_frame.shape[0]} RGB)")
+    if args.out:
+        out = Path(args.out)
+        if not out.is_absolute():
+            out = PROJECT_ROOT / out
+        out.parent.mkdir(parents=True, exist_ok=True)
+        iio.imwrite(str(out), goal_frame)
+        print(f"[make-goal] wrote {out}  ({goal_frame.shape[1]}x{goal_frame.shape[0]} RGB)")
+
+    if args.frames_dir:
+        save_frame_sequence(frames, args.frames_dir, args.frames_stride, success_step)
 
     if args.save_video:
         vout = Path(args.save_video)
