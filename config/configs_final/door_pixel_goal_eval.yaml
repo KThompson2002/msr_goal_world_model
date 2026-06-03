@@ -1,0 +1,59 @@
+seed: 100
+vae:
+  enc_latent_size: 256
+  enc_kernel_size: 3
+  dec_kernel_size: 4
+  stride: 2
+  pad: 1
+loss:
+  loss_type: rssm
+  image_loss: mse
+  recon_mult: !!float 1e3  
+  beta: !!float 1e-4  
+  lambda: !!float 1e-3 
+  kld_anneal_mode: linear
+  free_nats: 1.0
+  samples: 100
+trans:
+  stochastic_size: 16
+  deterministic_size: 256
+  past_length: 3
+  pred_length: 3
+  alpha: !!float 2e-4  
+  weight_decay: !!float 1e-4  
+train:
+  dataset: door_2k       # must match the checkpoint's training dataset
+  batch_size: 128
+  num_epochs: 150
+  device: cuda:0
+  render: false
+  save: true
+  eval: true
+  plot_freq: 10000
+  train_ratio: 0.9
+  load_path: runs/door/door_pixel_1  # <-- the pretrained WM to load
+  eval_only: true                     # <-- skip learn(), go straight to visualize_planner
+closed_loop:
+  closed_loop: true
+  policy: informative                  # CEM path (informative/maxdyn/pixel) -- NOT hardware
+  epochs_warmup: 0
+  num_rollout_steps: 100
+  plan_horizon: 12
+  num_batches: 100
+  buffer_capacity: 2000
+  samples: 100
+  elite_frac: 0.1
+  iters: 4
+  init_control: random
+  sigma_init: 2.0
+  sigma_min: 0.05
+  alpha: 0.4
+  # ---- goal-reaching, active immediately at eval (current_epoch stays 0) ----
+  goal_image_path: goals/door_open.png
+  goal_weight: 5.0               # info & goal are z-scored, so this is the info:goal ratio
+  goal_explore_epochs: 0         # 0 => beta_goal() is live at epoch 0 (eval never trains)
+  goal_anneal_epochs: 1          # beta jumps straight to goal_weight
+  goal_kl_clamp: 50.0            # cap per-step goal KL against confident-goal blow-up
+  normalize_objective: true
+  eval_num_rollout_steps: 200    # goal reaching usually wants > the default 100 steps
+config_name: configs_gripper/door_pixel_goal_eval

@@ -823,11 +823,6 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
                 idx += 1
         self.model.train()
 
-import rclpy
-from std_msgs.msg import String
-from wx200_motion.hardware_env import HardwareEnv
-import matplotlib.pyplot as plt
-import cv2
 
 class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
     """
@@ -835,7 +830,12 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
     by maximizing expected information gain over candidate action sequences.
     """
     def __init__(self, dataset, model, config, device):
-        
+        import rclpy
+        from std_msgs.msg import String
+        from wx200_motion.hardware_env import HardwareEnv
+        import matplotlib.pyplot as plt
+        import cv2
+
         # super().__init__(dataset, model, config, device)
         ClosedLoopRandomTrainer.__init__(self, dataset, model, config, device)
         # Override environment with real hardware

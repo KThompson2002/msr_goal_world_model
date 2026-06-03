@@ -108,19 +108,19 @@ def process_image(image, dataset_name, image_shape=image_shape, downscale=True):
     """
     Image processing
     """
-    # dataset_name = dataset_name.split('_')[0]
-    # if 'cartpole' in dataset_name: image = image[50:350, 100:400]   # Zoom on cartpole
-    # elif 'reacher' in dataset_name: image = image[100:-50, 100:-100]  # Zoom on reacher
-    # elif 'push' in dataset_name: image = image[100:-50, :-100, :]     # Zoom on robot # TODO: need to zoom on push?
-    # elif 'pointmaze' in dataset_name: image = image[110:-70, 20:-20, :]
-    # elif 'antmaze' in dataset_name: image = image[110:-70, 20:-20, :]
-    # elif dataset_name in meta_world_envs: # and metaworld_cam_name == 'corner': 
-    #     # always rotate Metaworld images
-    #     image = np.rot90(image, k=2)    # Metaworld corner images are upside down
-    # elif dataset_name in meta_world_envs and metaworld_cam_name == 'behindGripper':
-    #     pass 
-    # else: pass
-    pass
+    dataset_name = dataset_name.split('_')[0]
+    if 'cartpole' in dataset_name: image = image[50:350, 100:400]   # Zoom on cartpole
+    elif 'reacher' in dataset_name: image = image[100:-50, 100:-100]  # Zoom on reacher
+    elif 'push' in dataset_name: image = image[100:-50, :-100, :]     # Zoom on robot # TODO: need to zoom on push?
+    elif 'pointmaze' in dataset_name: image = image[110:-70, 20:-20, :]
+    elif 'antmaze' in dataset_name: image = image[110:-70, 20:-20, :]
+    elif dataset_name in meta_world_envs: # and metaworld_cam_name == 'corner': 
+        # always rotate Metaworld images
+        image = np.rot90(image, k=2)    # Metaworld corner images are upside down
+    elif dataset_name in meta_world_envs and metaworld_cam_name == 'behindGripper':
+        pass 
+    else: pass
+    # pass
 
     image = torch.from_numpy(image.copy()).permute(2, 0, 1)  # Get image tensor into (C, H, W)
 
