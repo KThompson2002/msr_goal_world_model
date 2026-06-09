@@ -156,17 +156,20 @@ class Evaluator():
         recon_frames = []
         pred_sequences = []
         plan_obj_vals = []
+        cem_costs = []  # full [num_action_samples] cost vector per step, for the objective plot
         env_rew = []
 
-        mj_data = env.unwrapped.data
-        robot_geom, obj_geom = get_mujoco_geom_keys_index(self.dataset_name)
+        # Comment out for hardware runs
+        if closed_loop_policy in ['informative', 'maxdyn', 'pixel']:
+            mj_data = env.unwrapped.data
+            robot_geom, obj_geom = get_mujoco_geom_keys_index(self.dataset_name)
 
         # Prime buffer with the first observation
         first_render_raw = env.render()
         for _ in range(past_len):
             frame_buffer.append(process_image(first_render_raw, self.dataset_name, downscale=True).permute(2, 0, 1))
 
-        if closed_loop_policy in ['informative', 'maxdyn', 'pixel', 'goal']:
+        if closed_loop_policy in ['informative', 'maxdyn', 'pixel']:
             trainer._init_cem_mu_sig()
             mu = trainer.init_control.clone()
             sigma = trainer.sigma.clone()
@@ -176,10 +179,11 @@ class Evaluator():
             curr_img = process_image(curr_render_raw, self.dataset_name, downscale=False).permute(2, 0, 1)
 
             # Plan next action sequence
-            if closed_loop_policy in ['informative', 'maxdyn', 'pixel', 'goal']:
+            if closed_loop_policy in ['informative', 'maxdyn', 'pixel']:
                 mu, costs, sigma = trainer._sample_cem(frame_buffer[-past_len:], mu=mu, sigma=sigma)
                 action_seq = mu.clone()
                 plan_obj_vals.append(costs[0].clone().cpu().item())
+                cem_costs.append(costs.detach().cpu())
             else:
                 act = [env.action_space.sample() for _ in range(pred_len)]
                 action_seq = torch.from_numpy(np.array(act)).to(device)
@@ -250,11 +254,56 @@ class Evaluator():
             'recon_frames': recon_frames,
             'pred_sequences': pred_sequences,
             'plan_obj_vals': plan_obj_vals,
+            'cem_costs': cem_costs,
             'env_rew': env_rew,
             'saved_state': saved_state,
             'closed_loop_policy': closed_loop_policy,
             'pred_len': pred_len,
         }
+
+    def plot_planner_objective(self, cem_costs, run_path, epoch=None, goal=False):
+        """Plot the per-step planner objective over a single rollout.
+
+        Mirrors the training-time median-objective plot (``Plotter`` 'obj'
+        branch): median line + 25/75 quantile band across the CEM candidate
+        axis, but with the x-axis being rollout steps instead of epochs.
+
+        Args:
+            cem_costs: list of ``[num_action_samples]`` cost tensors, one per step.
+            goal: if True, negate the cost (goal CEM cost is ``-info``) so the
+                curve reads as goal KL where lower = closer to the goal.
+        """
+        if not cem_costs:
+            return
+        data = torch.stack(cem_costs, dim=0).float()      # [steps, samples]
+        if goal:
+            data = -data
+        med = torch.median(data, dim=1).values
+        q25 = torch.quantile(data, 0.25, dim=1)
+        q75 = torch.quantile(data, 0.75, dim=1)
+        steps = list(range(len(med)))
+
+        fig, ax = plt.subplots(figsize=(8, 4))
+        ax.plot(steps, med.cpu().numpy(), label='median objective', color='darkorchid')
+        ax.fill_between(steps, q25.cpu().numpy(), q75.cpu().numpy(), color='darkorchid', alpha=0.1)
+        ax.set_xlabel('Rollout step')
+        ax.set_ylabel('Goal KL (mean over horizon)' if goal else 'Planner objective')
+        ax.set_title('Goal-matching objective over rollout' if goal else 'Planner objective over rollout')
+        ax.grid(True)
+        ax.legend()
+        plt.tight_layout()
+
+        prefix = 'goal_objective' if goal else 'planner_objective'
+        fig_name = f'{prefix}_{epoch}.png' if epoch is not None else f'{prefix}.png'
+        try:
+            filepath = run_path / fig_name
+            print(f'Saved planner objective plot to {filepath}')
+            fig.savefig(filepath)
+        except Exception as e:
+            print(e)
+            print('Exception occurred, saved planner objective plot to current directory')
+            fig.savefig(fig_name)
+        plt.close(fig)
 
     @staticmethod
     def _save_animation(ani, writer, run_path, vid_name):
@@ -311,7 +360,7 @@ class Evaluator():
         goal_image = getattr(trainer, 'goal_image', None)
         goal_col = pred_len if goal_image is not None else None
         if goal_col is not None:
-            # goal_disp = torch.flip(goal_image[:3], dims=[-2]).permute(1, 2, 0).detach().cpu().numpy()
+            goal_disp = torch.flip(goal_image[:3], dims=[-2]).permute(1, 2, 0).detach().cpu().numpy()
             ax[0, goal_col].set_title("Goal")
             ims[2 * goal_col].set_data(goal_disp)
 
@@ -340,6 +389,13 @@ class Evaluator():
         vid_name = ('CL_' if closed_loop else 'vis_OL_') + closed_loop_policy + f'_{trainer.curr_epoch}.mp4'
         self._save_animation(ani, writer, run_path, vid_name)
         plt.close(fig)
+
+        # Graph the planner objective over the rollout (median + 25/75 band),
+        # negated to read as goal KL when running a goal policy.
+        goal_active = (getattr(trainer, 'obj_fun', None) == 'goal'
+                       or getattr(trainer, 'goal_image', None) is not None)
+        self.plot_planner_objective(data['cem_costs'], run_path,
+                                    epoch=trainer.curr_epoch, goal=goal_active)
         return data['saved_state']
 
     # ------------------------------------------------------------------

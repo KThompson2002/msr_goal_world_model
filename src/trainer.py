@@ -777,18 +777,18 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
                 idx += 1
         self.model.train()
 
-
+import rclpy
+from std_msgs.msg import String
+from wx200_motion.hardware_env import HardwareEnv
+import matplotlib.pyplot as plt
+import cv2
 class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
     """
     Closed-loop trainer for real-world hardware experiments that selects actions
     by maximizing expected information gain over candidate action sequences.
     """
     def __init__(self, dataset, model, config, device):
-        import rclpy
-        from std_msgs.msg import String
-        from wx200_motion.hardware_env import HardwareEnv
-        import matplotlib.pyplot as plt
-        import cv2
+        
 
         # super().__init__(dataset, model, config, device)
         ClosedLoopRandomTrainer.__init__(self, dataset, model, config, device)
@@ -828,7 +828,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
 
         self.eval_num_rollout_steps = config['closed_loop'].get('eval_num_rollout_steps', self.num_rollout_steps)
         #### CAN CHANGE THIS HERE TO DETERMINE IF WANT TO DO MAXDYN OR INFORMATIVE
-        self.obj_fun = "maxdyn"
+        self.obj_fun = "informative"
 
         # Pre-populate replay buffer with hardware dataset
         # Buffers for saving dataset from pre-populate
