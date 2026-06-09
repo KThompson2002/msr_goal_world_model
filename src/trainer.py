@@ -480,6 +480,7 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
         self.current_epoch = 0
         self.mu_goal = None
         self.log_var_goal = None
+        self.goal_image = None
 
         goal_path = self.closed_cfg.get('goal_image_path', None)
         if goal_path and self.goal_weight > 0 and self.uses_rssm:
@@ -510,6 +511,7 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
             )
         self.mu_goal = mu_g[:, -1].detach()                                 # [1, Z]
         self.log_var_goal = log_var_g[:, -1].detach()                       # [1, Z]
+        self.goal_image = g.detach().cpu()                                  # [3, H, W] for visualization
         print(f"[goal] loaded {goal_file.name}; encoded to latent of shape {tuple(self.mu_goal.shape)} "
               f"(target beta={self.goal_weight}, explore_epochs={self.goal_explore_epochs}, "
               f"anneal_epochs={self.goal_anneal_epochs})")
