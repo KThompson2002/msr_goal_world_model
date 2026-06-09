@@ -306,6 +306,15 @@ class Evaluator():
         for a in ax.flatten():
             a.axis('off')
 
+        # When running a goal policy, sub out the last prediction tile (Pred t=pred_len)
+        # for the (vertically flipped) goal image as a static reference.
+        goal_image = getattr(trainer, 'goal_image', None)
+        goal_col = pred_len if goal_image is not None else None
+        if goal_col is not None:
+            goal_disp = torch.flip(goal_image[:3], dims=[-2]).permute(1, 2, 0).detach().cpu().numpy()
+            ax[0, goal_col].set_title("Goal")
+            ims[2 * goal_col].set_data(goal_disp)
+
         def update(frame_idx):
             # TODO: Plot KLD value / interaction count
             true_curr = true_frames[frame_idx].squeeze(0)
@@ -318,6 +327,8 @@ class Evaluator():
             ims[1].set_data(true_curr[:3].permute(1, 2, 0).detach().cpu().numpy())
 
             for j in range(1, cols):
+                if j == goal_col:
+                    continue  # static goal reference; leave the tile untouched
                 pred_frame = pred_sequences[frame_idx][j-1].squeeze(0)
                 ims[2 * j].set_data(pred_frame.permute(1, 2, 0).detach().cpu().numpy())
                 if j == 1:
