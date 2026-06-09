@@ -166,7 +166,7 @@ class Evaluator():
         for _ in range(past_len):
             frame_buffer.append(process_image(first_render_raw, self.dataset_name, downscale=True).permute(2, 0, 1))
 
-        if closed_loop_policy in ['informative', 'maxdyn', 'pixel']:
+        if closed_loop_policy in ['informative', 'maxdyn', 'pixel', 'goal']:
             trainer._init_cem_mu_sig()
             mu = trainer.init_control.clone()
             sigma = trainer.sigma.clone()
@@ -176,7 +176,7 @@ class Evaluator():
             curr_img = process_image(curr_render_raw, self.dataset_name, downscale=False).permute(2, 0, 1)
 
             # Plan next action sequence
-            if closed_loop_policy in ['informative', 'maxdyn', 'pixel']:
+            if closed_loop_policy in ['informative', 'maxdyn', 'pixel', 'goal']:
                 mu, costs, sigma = trainer._sample_cem(frame_buffer[-past_len:], mu=mu, sigma=sigma)
                 action_seq = mu.clone()
                 plan_obj_vals.append(costs[0].clone().cpu().item())

@@ -32,10 +32,10 @@ train:
   plot_freq: 10000
   train_ratio: 0.9
   load_path: runs/door/door_pixel_1  # <-- the pretrained WM to load
-  eval_only: true                     # <-- skip learn(), go straight to visualize_planner
+  eval_only: true
 closed_loop:
   closed_loop: true
-  policy: informative                  # CEM path (informative/maxdyn/pixel) -- NOT hardware
+  policy: goal                 # CEM path (informative/maxdyn/pixel)
   epochs_warmup: 0
   num_rollout_steps: 100
   plan_horizon: 12
@@ -47,13 +47,8 @@ closed_loop:
   init_control: random
   sigma_init: 2.0
   sigma_min: 0.05
-  alpha: 0.4
+  alpha: 1
   # ---- goal-reaching, active immediately at eval (current_epoch stays 0) ----
-  goal_image_path: goals/door_open.png
-  goal_weight: 5.0               # info & goal are z-scored, so this is the info:goal ratio
-  goal_explore_epochs: 0         # 0 => beta_goal() is live at epoch 0 (eval never trains)
-  goal_anneal_epochs: 1          # beta jumps straight to goal_weight
-  goal_kl_clamp: 50.0            # cap per-step goal KL against confident-goal blow-up
-  normalize_objective: true
-  eval_num_rollout_steps: 200    # goal reaching usually wants > the default 100 steps
-config_name: configs_gripper/door_pixel_goal_eval
+  goal_image_path: goals/door_seq/frame_87.png
+  eval_num_rollout_steps: 200 
+config_name: configs_final/door_pixel_goal_eval
