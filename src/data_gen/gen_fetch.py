@@ -34,15 +34,16 @@ from src.utils import format_time, set_seed
 gym.register_envs(gymnasium_robotics)
 
 # Parameters for dataset
-env_name = 'drawer'                                           # Gym environment name
+env_name = 'lever'                                           # Gym environment name
 dataset_size = int(2e3)                                       # Number of samples: (img, next_img, control) tuple
 # OUTPUT_NAME = env_name + f'_isom_{dataset_size // 1000}k'   # Output name of dataset (alt camera)
-OUTPUT_NAME = env_name + f'_gripper_{dataset_size // 1000}k'  # Output name of dataset
+# OUTPUT_NAME = env_name + f'_gripper_{dataset_size // 1000}k'  # Output name of dataset
+OUTPUT_NAME = env_name + f'{dataset_size // 1000}k'
 image_shape = (64, 64, 3)                                     # Downsampled image shape
 past_length = 3                                               # Number of previous observations to use for training
 pred_length = 3                                               # Number of timesteps to predict in the future
 new_dt = None                                                 # Desired new timestep in seconds (None = leave MJCF alone)
-metaworld_cam_name = 'gripperPOV'                             # corner | corner3 | behindGripper | gripperPOV
+metaworld_cam_name = 'corner3'                             # corner | corner3 | behindGripper | gripperPOV
 
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 DATA_PATH = PROJECT_ROOT / "data"

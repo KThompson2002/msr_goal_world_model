@@ -47,7 +47,7 @@ closed_loop:
   init_control: random
   sigma_init: 2.0
   sigma_min: 0.05
-  alpha: 1
+  alpha: 0.4
   # ---- goal-reaching, active immediately at eval (current_epoch stays 0) ----
   goal_image_path: goals/coffee_seq/frame_37.png
   eval_num_rollout_steps: 200 

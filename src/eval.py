@@ -311,7 +311,7 @@ class Evaluator():
         goal_image = getattr(trainer, 'goal_image', None)
         goal_col = pred_len if goal_image is not None else None
         if goal_col is not None:
-            goal_disp = torch.flip(goal_image[:3], dims=[-2]).permute(1, 2, 0).detach().cpu().numpy()
+            # goal_disp = torch.flip(goal_image[:3], dims=[-2]).permute(1, 2, 0).detach().cpu().numpy()
             ax[0, goal_col].set_title("Goal")
             ims[2 * goal_col].set_data(goal_disp)
 

@@ -504,21 +504,7 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
         self.log_var_goal = log_var_g[:, -1].detach()                       # [1, Z]
         print(f"[goal] loaded {goal_file.name}; encoded to latent of shape {tuple(self.mu_goal.shape)}")
         self.goal_image = g.detach().cpu()                                  # [3, H, W] for visualization
-        print(f"[goal] loaded {goal_file.name}; encoded to latent of shape {tuple(self.mu_goal.shape)} "
-              f"(target beta={self.goal_weight}, explore_epochs={self.goal_explore_epochs}, "
-              f"anneal_epochs={self.goal_anneal_epochs})")
-
-    def beta_goal(self):
-        """Annealed goal weight. 0 before ``goal_explore_epochs``, then linearly
-        ramps to ``goal_weight`` over ``goal_anneal_epochs``.
-        Mirrors :meth:`RSSMLoss.kld_anneal`.
-        """
-        if self.mu_goal is None or self.goal_weight <= 0:
-            return 0.0
-        e = self.current_epoch - self.goal_explore_epochs
-        if e < 0:
-            return 0.0
-        return self.goal_weight * min(1.0, (e + 1) / self.goal_anneal_epochs)
+        print(f"[goal] loaded {goal_file.name}; encoded to latent of shape {tuple(self.mu_goal.shape)} ")
 
     def _init_cem_mu_sig(self):
         """

@@ -84,7 +84,7 @@ def _build_trainer(dataset, model, config, device):
         policy_type = config['closed_loop'].get('policy', None)
         if policy_type == 'random':
             return ClosedLoopRandomTrainer(dataset, model, config, device)
-        if policy_type in ('informative', 'maxdyn', 'pixel', 'eig'):
+        if policy_type in ('informative', 'maxdyn', 'pixel', 'eig', 'goal'):
             return ClosedLoopInformativeTrainer(dataset, model, config, device)
         if policy_type == 'hardware':
             return ClosedLoopHardwareTrainer(dataset, model, config, device)

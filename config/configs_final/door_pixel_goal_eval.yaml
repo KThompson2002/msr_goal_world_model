@@ -25,7 +25,7 @@ train:
   dataset: door_2k       # must match the checkpoint's training dataset
   batch_size: 128
   num_epochs: 150
-  device: cuda:0
+  device: cuda:1
   render: false
   save: true
   eval: true
@@ -47,8 +47,8 @@ closed_loop:
   init_control: random
   sigma_init: 2.0
   sigma_min: 0.05
-  alpha: 1
+  alpha: 0.4
   # ---- goal-reaching, active immediately at eval (current_epoch stays 0) ----
-  goal_image_path: goals/door_seq/frame_87.png
+  goal_image_path: goals/door_seq/frame_50.png
   eval_num_rollout_steps: 200 
 config_name: configs_final/door_pixel_goal_eval
