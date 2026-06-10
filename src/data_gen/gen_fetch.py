@@ -34,7 +34,7 @@ from src.utils import format_time, set_seed
 gym.register_envs(gymnasium_robotics)
 
 # Parameters for dataset
-env_name = 'lever'                                           # Gym environment name
+env_name = 'faucet'                                           # Gym environment name
 dataset_size = int(2e3)                                       # Number of samples: (img, next_img, control) tuple
 # OUTPUT_NAME = env_name + f'_isom_{dataset_size // 1000}k'   # Output name of dataset (alt camera)
 # OUTPUT_NAME = env_name + f'_gripper_{dataset_size // 1000}k'  # Output name of dataset
