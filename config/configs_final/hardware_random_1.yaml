@@ -12,7 +12,7 @@ loss:
   loss_type: rssm         # Loss type to use: mse | uncertainty  # TODO: Change this setup for rssm
   image_loss: mse                   # Image reconstruction loss type: mse | nll
   recon_mult: !!float 1e3           # MSE Reconstruction loss multiplier
-  beta: !!float 1e-4               # Standard Gaussian KL multiplier
+  beta: !!float 7e-5               # Standard Gaussian KL multiplier
   lambda: !!float 1e-3              # Transition KL multiplier
   kld_anneal_mode: linear           # Beta annealing mode: const | linear
 # Transition model hyperparams
@@ -21,14 +21,14 @@ trans:
   deterministic_size: 128             # Deterministic state model latent dim
   past_length: 3                    # Length of image history passed into encoder
   pred_length: 3                    # Length of image prediction horizon
-  alpha: !!float 2e-4               # Learning rate
+  alpha: !!float 8e-5               # Learning rate
   weight_decay: !!float 1e-4        # Adam optimizer weight decay
   control_size: 2
 # Training settings
 train:
   dataset: drawer_gripper_2k      # Which dataset to use for training (in data/)
   batch_size: 128
-  num_epochs: 50             # Normally 100
+  num_epochs: 100             # Normally 100
   device: cuda:0             # cpu | cuda:0 | cuda:1 | cuda:2
   render: False              # Whether to render live interactive training plot, or simply save after training is finished
   save: True                 # Whether to save final trained model and training plot
@@ -50,10 +50,21 @@ closed_loop:
   elite_frac: 0.1                   # Fraction of action sequences to use as elites for CEM
   iters: 3                          # Number of CEM iterations
   init_control: random              # Initial control sequence: zero | random | from_txt
-  sigma_init: 0.05                   # Initial stddev for sampling actions
+  sigma_init: 0.075                   # Initial stddev for sampling actions
   sigma_min: 0.01                   # Minimum stddev for sampling actions
   alpha: 0.2                       # Smoothing factor for updating action distribution
   hardware: True
+  # Initial-buffer source before informative actions begin.
+  init_buffer:
+    source: scan                   # scan | random  (omit / load via train.dataset + epochs_warmup>=0)
+    scan_name: hardware_scan_raster # saved to data/<scan_name>/<scan_name>.pt, reloadable as a dataset
+    scan_speed: 0.08               # commanded |dx|,|dy| during the scan (<= action clip 0.1)
+    scan_steps_y: 90               # length of one up/down leg; legs zig-zag (+x,+y) then (+x,-y)
+    num_scans: 8                   # scans (= object repositions); each a +x zig-zag at a different tilt
+    scan_angle_start_deg: 12.0      # first leg tilt from +y toward +x
+    scan_angle_step_deg: 2.0       # added tilt per scan
+    scan_pause_sec: 10.0            # seconds to stop+reset+reposition object between scans
+    # each sweep starts from the 'Start' named pose (position_server) via env.reset()
 
 # env_inters = num_epochs * num_rollout_steps - # interactions collected from environment
     # 500 * 100 = 50,000
