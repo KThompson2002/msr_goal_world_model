@@ -639,7 +639,7 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
             if self.obj_fun == 'goal':
                 # print(f"Info is: {info}")
                 return -info
-            
+
             return info
 
     def _sample_cem(self, frame_buffer, mu=None, sigma=None):
@@ -777,19 +777,17 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
                 idx += 1
         self.model.train()
 
-
+import rclpy
+from std_msgs.msg import String
+from src.hardware_env import StretchHardwareEnv, make_hardware_env
+import matplotlib.pyplot as plt
+import cv2
 class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
     """
     Closed-loop trainer for real-world hardware experiments that selects actions
     by maximizing expected information gain over candidate action sequences.
     """
     def __init__(self, dataset, model, config, device):
-        import rclpy
-        from std_msgs.msg import String
-        from wx200_motion.hardware_env import HardwareEnv
-        import matplotlib.pyplot as plt
-        import cv2
-
         # super().__init__(dataset, model, config, device)
         ClosedLoopRandomTrainer.__init__(self, dataset, model, config, device)
         # Override environment with real hardware
@@ -799,21 +797,26 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         #     frame_height=config['vae']['in_image_shape'][2]
         # )
         self.stop_requested = False
-        # if not rclpy.ok():
-        #     rclpy.init()
-        rclpy.init()
-        self.env = HardwareEnv()
-        self.env.create_subscription(String, '/wx200/reset', self.test_reset_cb, 10)
-        self.start_now = False
-        tic = time.time()
-        while not self.start_now and rclpy.ok():
-            rclpy.spin_once(self.env, timeout_sec=1.0)
-            self.env.get_logger().info("Waiting for hardware environment to be ready...")
-            time.sleep(1.0)
-            toc = time.time()
-            if toc - tic > 5:
-                print("I'm guessing we're at reset already...")
-                self.start_now = True
+        # gen_scan.py may have initialized rclpy already when generating the
+        # scan dataset at startup; init only if it hasn't.
+        if not rclpy.ok():
+            rclpy.init()
+        self.env = make_hardware_env(config.get('hardware'))
+        # Stretch env spins itself and waits for cbf_filter/TF in its constructor;
+        # the legacy WX200 env needs the /wx200/reset handshake spun from here.
+        if not isinstance(self.env, StretchHardwareEnv):
+            self.env.create_subscription(String, '/wx200/reset', self.test_reset_cb, 10)
+            self.start_now = False
+            tic = time.time()
+            while not self.start_now and rclpy.ok():
+                rclpy.spin_once(self.env, timeout_sec=1.0)
+                self.env.get_logger().info("Waiting for hardware environment to be ready...")
+                time.sleep(1.0)
+                toc = time.time()
+                if toc - tic > 5:
+                    print("I'm guessing we're at reset already...")
+                    self.start_now = True
+        self.action_dim = self.env.action_space.low.shape[0]
 
         # Re-env is set
         self.closed_cfg = config.get('closed_loop', {})
@@ -828,13 +831,13 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
 
         self.eval_num_rollout_steps = config['closed_loop'].get('eval_num_rollout_steps', self.num_rollout_steps)
         #### CAN CHANGE THIS HERE TO DETERMINE IF WANT TO DO MAXDYN OR INFORMATIVE
-        self.obj_fun = "informative"
+        self.obj_fun = "pixel"
 
         # Pre-populate replay buffer with hardware dataset
         # Buffers for saving dataset from pre-populate
         # predefine buffer size for computational efficiency
         self.data_prev = torch.zeros((self.num_rollout_steps * self.num_epochs, self.past_length, 3, *self.in_image_shape[1:]), dtype=torch.float32)
-        self.data_act = torch.zeros((self.num_rollout_steps * self.num_epochs, self.pred_length, 2), dtype=torch.float32)
+        self.data_act = torch.zeros((self.num_rollout_steps * self.num_epochs, self.pred_length, self.action_dim), dtype=torch.float32)
         self.data_next = torch.zeros((self.num_rollout_steps * self.num_epochs, self.pred_length, 3, *self.in_image_shape[1:]), dtype=torch.float32)
         self._prepop_prev, self._prepop_next, self._prepop_act = [], [], []
         # print(f"Pre-loading replay buffer with {len(self.dataset)} samples from hardware dataset...")
@@ -872,7 +875,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
             self.num_rollout_steps = config['closed_loop']['num_rollout_steps']
             for i in range(len(self.dataset)):
                 x, x_next, u = self.dataset[i]  # Get sample from dataset
-                
+
                 # Add to replay buffer (assuming reward=0, done=False for hardware data)
                 self.replay_buffer.add(
                     img = x,                    # (past_length, H, W, C)
@@ -881,7 +884,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                     next_img = x_next,          # (pred_length, H, W, C)
                     done = False                # Placeholder done flag
                 )
-            
+
             print(f"Replay buffer initialized with {self.replay_buffer.size} samples")
 
     def test_reset_cb(self, msg):
@@ -903,7 +906,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
             "next_images": self.data_next  # (N, pred_length, C, H, W)
         }, out_path)
         print(f"Saved training dataset: {out_path}")
-    
+
     def collect_rollouts(self, epoch):
         """
         Collect observations and save them to replay buffer
@@ -921,13 +924,13 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         mu = self.init_control.clone()
         sigma = self.sigma.clone()
         while idx < self.num_rollout_steps and not self.stop_requested and rclpy.ok():
-            
+
             # Get current frame from robot
             curr_img = self.env.render()  # Returns (C, H, W)
             if curr_img is None:
                 self.env.get_logger().warn("Failed to get image from robot")
                 continue
-            
+
             if len(frame_buffer) == 0 and epoch > self.epochs_warmup:
                 for _ in range(self.past_length):
                     # frame_buffer.append(self.env.render().to(torch.float32))
@@ -945,20 +948,16 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                 act = torch.from_numpy(self.env.action_space.sample()).to(self.device)
             else:
                 self.env.get_logger().info(f'Switching to informative action selection. \n')
-                act, cost, sigma = self._select_information_action(frame_buffer)
-                act = act[0]
+                mu, cost, sigma = self._select_information_action(frame_buffer)
+                # act = act[0]
+                act = mu[0].clone()
                 if idx == 0:
                     tic2 = time.time()
                     print(f"CEM planning took {(tic2 - tic):.3f}s per action")
-            
+
             # Send action to robot
             env_act = act.cpu().detach().numpy()
             self.env.step(env_act)
-            # action = self.env.action_space.low.shape[0]
-            # env_act = act.cpu().detach().numpy()[:action]
-            # if act.shape[-1] < self.model.control_size:
-            #     pad = torch.zeros(self.model.control_size - act.shape[-1], device=act.device)
-            #     act = torch.cat([act, pad])
             act_buffer.append(act)
 
             # Small delay for robot to execute
@@ -968,7 +967,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
             if next_img is None:
                 self.env.get_logger().warn("Failed to get next image from robot")
                 continue
-            
+
             # Slide buffer
             if len(frame_buffer) == self.past_length + self.pred_length:
                 frame_buffer.pop(0)
@@ -1006,15 +1005,15 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
             ctrl_freq.append(toc - tic)
             if idx == (self.num_rollout_steps-1): # and epoch == self.epochs_warmup:
                 print(f"Average control frequency: {(1. / np.mean(ctrl_freq)):.3f} Hz. \nDon't forget to move the cube!")
-        
-        self.env.step(np.array([0.0, 0.0]))
-        self.env.step(np.array([0.0, 0.0]))
+
+        self.env.step(np.zeros(self.action_dim))
+        self.env.step(np.zeros(self.action_dim))
         if epoch == self.epochs_warmup:
             print("4 seconds to change cube position; don't reset position...")
             time.sleep(4.0)
         else:
             obs, _ = self.env.reset()
-        
+
         self.model.train()
 
     def train(self, epoch):
@@ -1067,9 +1066,9 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         plt.savefig("/home/kyle-thompson/FinalProject/ws/src/runs/hardware/train_pred.png")
 
         return avg_model_loss
-    
+
     def learn(self):
-        try: 
+        try:
             model_loss = 0.0
             pbar = tqdm(range(self.num_epochs), desc="Training")
             if self.stop_requested or not rclpy.ok():
@@ -1099,7 +1098,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                     if self.config['train']['eval']: self.evaluate(self.config['run_path'])
                     self.model.train()
                 self.plotter.save(self.config['run_path'])
-                
+
             pbar.close()
         except KeyboardInterrupt:
             print('Manual interrupt occured, ending training')

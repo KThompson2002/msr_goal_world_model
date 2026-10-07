@@ -133,6 +133,25 @@ def main():
         )
     device = torch.device(config['train']['device'])
 
+    # Hardware scan dataset: generate it on the robot if missing (or forced),
+    # otherwise reuse the saved one like any other dataset.
+    scan_cfg = config.get('scan')
+    if scan_cfg is not None:
+        dataset_file = (DATA_PATH / config['train']['dataset'].split('_')[0]
+                        / f"{config['train']['dataset']}.pt")
+        if scan_cfg.get('force_new', False) or not dataset_file.exists():
+            from src.data_gen.gen_scan import generate_scan_dataset
+            reason = 'force_new set' if scan_cfg.get('force_new', False) else 'no saved scan found'
+            print(f"Generating scan dataset ({reason}): {dataset_file}\n")
+            generate_scan_dataset(
+                scan_cfg, config['train']['dataset'],
+                past_length=config['trans']['past_length'],
+                pred_length=config['trans']['pred_length'],
+                hw_cfg=config.get('hardware'),
+            )
+        else:
+            print(f"Reusing saved scan dataset: {dataset_file}\n")
+
     # Dataset (also fills in derived image/control shapes)
     print(f"Loading dataset: {config['train']['dataset']}\n")
     dataset = E2CDataset(config)
