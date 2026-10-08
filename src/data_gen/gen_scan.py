@@ -75,16 +75,16 @@ def build_set_actions(set_idx, cfg):
         actions += [cfg['speed'] * act] * int(cfg['steps_per_sweep'])
     return actions
 
-import rclpy
-from src.hardware_env import make_hardware_env
+from src.remote_env import make_hardware_env, uses_ros
 
 def generate_scan_dataset(scan_cfg, dataset_name, past_length=3, pred_length=3, hw_cfg=None):
     """Run the raster scan on hardware and save it as a standard dataset.
 
-    Initializes rclpy only if the caller hasn't, and never shuts it down --
-    the trainer creates its own node on the same context afterwards. Returns
-    the path of the saved ``.pt``. ``hw_cfg`` is the config's ``hardware:``
-    block (see :func:`src.hardware_env.make_hardware_env`).
+    For in-process ROS envs, initializes rclpy only if the caller hasn't, and
+    never shuts it down -- the trainer creates its own node on the same context
+    afterwards. Remote envs need no ROS here. Returns the path of the saved
+    ``.pt``. ``hw_cfg`` is the config's ``hardware:`` block (see
+    :func:`src.remote_env.make_hardware_env`).
     """
 
     start_time = time.perf_counter()
@@ -92,8 +92,10 @@ def generate_scan_dataset(scan_cfg, dataset_name, past_length=3, pred_length=3, 
            **{k: v for k, v in (scan_cfg or {}).items() if k in DEFAULT_SCAN_CFG}}
     num_sets = int(cfg['num_sets'])
 
-    if not rclpy.ok():
-        rclpy.init()
+    if uses_ros(hw_cfg):
+        import rclpy
+        if not rclpy.ok():
+            rclpy.init()
     env = make_hardware_env(hw_cfg)
     action_dim = env.action_space.low.shape[0]
 
@@ -133,7 +135,7 @@ def generate_scan_dataset(scan_cfg, dataset_name, past_length=3, pred_length=3, 
                       f"{cfg['pause_sec']}s to reposition the object...")
                 time.sleep(float(cfg['pause_sec']))
     finally:
-        env.shutdown()  # stop arm, release camera for any node created next
+        env.shutdown()  # stop arm, release camera (or close the remote connection)
         env.destroy_node()
 
     if len(prev_windows) == 0:

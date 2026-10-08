@@ -5,8 +5,8 @@ Hardware environments for closed-loop training on real robots.
   ``stretch_ee_vel_control`` package (see ``INTEGRATION.md``). Actions are 2D
   end-effector velocities in the cbf_filter's motion plane (``[dy, dz]`` in
   ``base_link`` for ``plane='yz'``; arm reach is -y, up is +z).
-- :func:`make_hardware_env` -- builds the env selected by the config's
-  ``hardware:`` block, falling back to the legacy WX200 ``HardwareEnv``.
+- Built through :func:`src.remote_env.make_hardware_env`, and served to a
+  remote trainer by ``src/env_server.py``.
 
 Each ``step`` holds the action for a fixed ``action_dt`` and then commands
 zero, so one action is always the same displacement regardless of how long
@@ -181,19 +181,3 @@ class StretchHardwareEnv(Node):
             self.camera.release()
         cv2.destroyAllWindows()
 
-
-def make_hardware_env(hw_cfg=None):
-    """
-    Build the hardware env from a config's ``hardware:`` block.
-
-    ``robot: stretch`` gives :class:`StretchHardwareEnv` (remaining keys are its
-    kwargs); a missing block or ``robot: wx200`` gives the legacy WX200 env.
-    """
-    hw_cfg = dict(hw_cfg or {})
-    robot = hw_cfg.pop('robot', 'wx200')
-    if robot == 'stretch':
-        return StretchHardwareEnv(**hw_cfg)
-    if robot == 'wx200':
-        from wx200_motion.hardware_env import HardwareEnv
-        return HardwareEnv()
-    raise ValueError(f"hardware.robot must be 'stretch' or 'wx200', got '{robot}'")

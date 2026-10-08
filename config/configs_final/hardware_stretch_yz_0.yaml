@@ -57,13 +57,17 @@ closed_loop:
 # Robot env (src/hardware_env.py). Actions are [dy, dz] m/s in base_link:
 # arm reach is -y, up is +z. Each action is held for action_dt, then zeroed.
 hardware:
-  robot: stretch             # stretch | wx200
+  robot: stretch             # stretch | wx200 | remote (trainer on the GPU server; src/env_server.py on the laptop)
   plane: yz                  # must match cbf_filter.launch.py plane:=
   action_dt: 0.4             # s each action is held (0.05 m/s * 0.2 s = 1 cm per step)
   max_speed: 0.05            # m/s per-axis action clip; ee_velocity saturates near 0.1
   publish_hz: 20.0           # command republish rate (watchdog is 0.25 s)
   camera: /dev/video2
   image_size: 64
+  # Remote only: env server address as seen by the trainer (SSH tunnel end).
+  # The env server reads the robot-side keys above and ignores these.
+  host: 127.0.0.1
+  port: 6000
 # Hardware raster-scan dataset (run by src/data_gen/gen_scan.py at startup
 # when data/hardware/<train.dataset>.pt is missing or force_new is set).
 # Home is the retracted/low corner (y=-0.42, z=0.845): sweeps go up/down in z

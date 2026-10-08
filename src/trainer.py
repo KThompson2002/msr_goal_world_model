@@ -777,11 +777,10 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
                 idx += 1
         self.model.train()
 
-import rclpy
-from std_msgs.msg import String
-from src.hardware_env import StretchHardwareEnv, make_hardware_env
 import matplotlib.pyplot as plt
 import cv2
+# ROS-free: rclpy is imported only when the configured env runs ROS in-process
+from src.remote_env import make_hardware_env, uses_ros
 class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
     """
     Closed-loop trainer for real-world hardware experiments that selects actions
@@ -797,14 +796,20 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         #     frame_height=config['vae']['in_image_shape'][2]
         # )
         self.stop_requested = False
-        # gen_scan.py may have initialized rclpy already when generating the
-        # scan dataset at startup; init only if it hasn't.
-        if not rclpy.ok():
-            rclpy.init()
-        self.env = make_hardware_env(config.get('hardware'))
-        # Stretch env spins itself and waits for cbf_filter/TF in its constructor;
-        # the legacy WX200 env needs the /wx200/reset handshake spun from here.
-        if not isinstance(self.env, StretchHardwareEnv):
+        hw_cfg = config.get('hardware')
+        self.uses_ros = uses_ros(hw_cfg)
+        if self.uses_ros:
+            import rclpy
+            # gen_scan.py may have initialized rclpy already when generating the
+            # scan dataset at startup; init only if it hasn't.
+            if not rclpy.ok():
+                rclpy.init()
+        self.env = make_hardware_env(hw_cfg)
+        # Stretch and remote envs are ready once constructed; the legacy WX200
+        # env needs the /wx200/reset handshake spun from here.
+        if (hw_cfg or {}).get('robot', 'wx200') == 'wx200':
+            import rclpy
+            from std_msgs.msg import String
             self.env.create_subscription(String, '/wx200/reset', self.test_reset_cb, 10)
             self.start_now = False
             tic = time.time()
@@ -856,7 +861,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                     print("Stop requested, ending training loop.")
                     break
                 self.collect_rollouts(-1)"""
-            if len(self._prepop_prev) > 0 or not rclpy.ok() or self.stop_requested:
+            if len(self._prepop_prev) > 0 or not self._ros_ok() or self.stop_requested:
                 run_path = self.config['run_path']
                 run_path = Path(run_path) if not isinstance(run_path, Path) else run_path
                 out_dir = run_path
@@ -886,6 +891,13 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                 )
 
             print(f"Replay buffer initialized with {self.replay_buffer.size} samples")
+
+    def _ros_ok(self):
+        """False once ROS has shut down; always True when the env doesn't use ROS here."""
+        if not self.uses_ros:
+            return True
+        import rclpy
+        return rclpy.ok()
 
     def test_reset_cb(self, msg):
         """
@@ -923,7 +935,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         self._init_cem_mu_sig()
         mu = self.init_control.clone()
         sigma = self.sigma.clone()
-        while idx < self.num_rollout_steps and not self.stop_requested and rclpy.ok():
+        while idx < self.num_rollout_steps and not self.stop_requested and self._ros_ok():
 
             # Get current frame from robot
             curr_img = self.env.render()  # Returns (C, H, W)
@@ -1024,7 +1036,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         total_model_loss = 0.0
         scaler = torch.cuda.amp.GradScaler()
         for i in range(self.num_batches):
-            if self.stop_requested or not rclpy.ok():
+            if self.stop_requested or not self._ros_ok():
                 print("Stop requested, ending training loop.")
                 break
             # Unload batch
@@ -1063,7 +1075,10 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         ax[0].set_title("Model Prediction")
         ax[1].set_title("Ground Truth")
         ax[1].imshow(cv2.cvtColor(train_return['x_next'][0,-1].permute(1,2,0).cpu().numpy(), cv2.COLOR_BGR2RGB))
-        plt.savefig("/home/kyle-thompson/FinalProject/ws/src/runs/hardware/train_pred.png")
+        run_path = Path(self.config['run_path'])
+        run_path.mkdir(parents=True, exist_ok=True)
+        fig.savefig(run_path / "train_pred.png")
+        plt.close(fig)
 
         return avg_model_loss
 
@@ -1071,11 +1086,11 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         try:
             model_loss = 0.0
             pbar = tqdm(range(self.num_epochs), desc="Training")
-            if self.stop_requested or not rclpy.ok():
+            if self.stop_requested or not self._ros_ok():
                 print("Stop requested, ending learning loop.")
                 return
             for epoch in range(self.num_epochs):
-                if self.stop_requested or not rclpy.ok():
+                if self.stop_requested or not self._ros_ok():
                     print("Stop requested, ending learning loop.")
                     break
                 self.curr_epoch = epoch
