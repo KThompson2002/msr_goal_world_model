@@ -781,6 +781,7 @@ import matplotlib.pyplot as plt
 import cv2
 # ROS-free: rclpy is imported only when the configured env runs ROS in-process
 from src.remote_env import control_period, make_hardware_env, uses_ros
+from src.state_log import StateLog, log_states_enabled
 class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
     """
     Closed-loop trainer for real-world hardware experiments that selects actions
@@ -799,6 +800,9 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         hw_cfg = config.get('hardware')
         self.uses_ros = uses_ros(hw_cfg)
         self.control_period = control_period(hw_cfg)
+        # Per-frame image + EE position log, saved to run_path/state_log.pt
+        self.state_log = StateLog() if log_states_enabled(hw_cfg) else None
+        self.num_logged_rollouts = 0
         if self.uses_ros:
             import rclpy
             # gen_scan.py may have initialized rclpy already when generating the
@@ -937,6 +941,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         mu = self.init_control.clone()
         sigma = self.sigma.clone()
         last_send = None
+        num_sent = 0   # actions sent this rollout (state log step index)
         # No hold: each action runs until the next one is sent, so the arm keeps
         # executing the previous action while the next is planned. frame_buffer[k]
         # is captured right before act_buffer[k] starts, making frame k+1 its result.
@@ -973,11 +978,16 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                 continue
 
             # Send action to robot
-            self.env.step(act.cpu().detach().numpy())
+            obs, *_ = self.env.step(act.cpu().detach().numpy())
             now = time.time()
             if last_send is not None:
                 ctrl_freq.append(now - last_send)
             last_send = now
+            if self.state_log is not None:
+                # obs is the EE position as the action starts, i.e. where img was taken
+                self.state_log.add(img, obs, act, epoch=epoch, rollout=self.num_logged_rollouts,
+                                   step=num_sent, t=now, phase='rollout')
+            num_sent += 1
 
             # Slide buffer
             if len(frame_buffer) == self.past_length + self.pred_length:
@@ -1016,6 +1026,9 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                 print(f"Average control frequency: {(1. / np.mean(ctrl_freq)):.3f} Hz. \nDon't forget to move the cube!")
 
         self.env.step(np.zeros(self.action_dim))
+        if self.state_log is not None:
+            self.num_logged_rollouts += 1
+            self.state_log.save(Path(self.config['run_path']) / "state_log.pt")
         if epoch == self.epochs_warmup:
             print("4 seconds to change cube position; don't reset position...")
             time.sleep(4.0)

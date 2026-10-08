@@ -76,6 +76,7 @@ def build_set_actions(set_idx, cfg):
     return actions
 
 from src.remote_env import control_period, make_hardware_env, uses_ros
+from src.state_log import StateLog, log_states_enabled
 
 def generate_scan_dataset(scan_cfg, dataset_name, past_length=3, pred_length=3, hw_cfg=None):
     """Run the raster scan on hardware and save it as a standard dataset.
@@ -99,6 +100,9 @@ def generate_scan_dataset(scan_cfg, dataset_name, past_length=3, pred_length=3, 
     env = make_hardware_env(hw_cfg)
     action_dim = env.action_space.low.shape[0]
     period = control_period(hw_cfg)
+    # Per-frame image + EE position log, saved next to the dataset
+    state_log = StateLog() if log_states_enabled(hw_cfg) else None
+    dataset_dir = DATA_PATH / dataset_name.split('_')[0]
 
     prev_windows, act_windows, next_windows = [], [], []
     try:
@@ -112,12 +116,17 @@ def generate_scan_dataset(scan_cfg, dataset_name, past_length=3, pred_length=3, 
             frame_buffer, act_buffer = [], []
             plan = build_set_actions(set_idx, cfg)
             last_send = None
-            for act in tqdm(plan, desc=f"Scan set {set_idx + 1}/{num_sets}"):
+            for step_idx, act in enumerate(tqdm(plan, desc=f"Scan set {set_idx + 1}/{num_sets}")):
                 if last_send is not None:
                     time.sleep(max(0.0, last_send + period - time.time()))
-                img = process_image(env.render(), dataset_name)
-                env.step(act)
+                raw = env.render()
+                img = process_image(raw, dataset_name)
+                obs, *_ = env.step(act)
                 last_send = time.time()
+                if state_log is not None:
+                    # obs is the EE position as the action starts, i.e. where raw was taken
+                    state_log.add(raw, obs, act, epoch=-1, rollout=set_idx, step=step_idx,
+                                  t=last_send, phase='scan')
 
                 # Slide frame obs history frame buffer to next image
                 if len(frame_buffer) == past_length + pred_length:
@@ -138,6 +147,8 @@ def generate_scan_dataset(scan_cfg, dataset_name, past_length=3, pred_length=3, 
                     ))
 
             env.step(np.zeros(action_dim, dtype=np.float32))
+            if state_log is not None:
+                state_log.save(dataset_dir / f"{dataset_name}_state_log.pt")
             env.reset()
             if set_idx < num_sets - 1:
                 print(f"\nSet {set_idx + 1}/{num_sets} done. "
@@ -151,7 +162,6 @@ def generate_scan_dataset(scan_cfg, dataset_name, past_length=3, pred_length=3, 
         raise RuntimeError('Scan produced no samples -- check camera and arm topics')
 
     # Saving dataset as dictionary
-    dataset_dir = DATA_PATH / dataset_name.split('_')[0]
     dataset_dir.mkdir(parents=True, exist_ok=True)
     out_path = dataset_dir / f"{dataset_name}.pt"
     torch.save({

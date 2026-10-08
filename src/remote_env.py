@@ -36,7 +36,7 @@ import numpy as np
 DEFAULT_HOST = '127.0.0.1'
 DEFAULT_PORT = 6000
 REMOTE_KEYS = ('host', 'port', 'connect_timeout')   # client-only config keys
-TRAINER_KEYS = ('control_period',)                  # read by the trainer/scan, not the env
+TRAINER_KEYS = ('control_period', 'log_states')     # read by the trainer/scan, not the env
 
 
 def control_period(hw_cfg):

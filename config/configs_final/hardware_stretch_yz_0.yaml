@@ -66,6 +66,7 @@ hardware:
   publish_hz: 20.0           # command republish rate (watchdog is 0.25 s)
   camera: /dev/video2
   image_size: 64
+  log_states: True           # save each captured frame + EE [x,y,z] (run_path/state_log.pt, data/hardware/<dataset>_state_log.pt for the scan)
   # Remote only: env server address as seen by the trainer (SSH tunnel end).
   # The env server reads the robot-side keys above and ignores these.
   host: 127.0.0.1
@@ -75,7 +76,7 @@ hardware:
 # Home is the retracted/low corner (y=-0.42, z=0.845): sweeps go up/down in z
 # while each set drifts out along -y.
 scan:
-  force_new: True           # True: re-run the scan on the robot even if the .pt exists
+  force_new: False           # True: re-run the scan on the robot even if the .pt exists
   speed: 0.05                # |v| of each sweep; components stay under max_speed
   steps_per_sweep: 50        # z box is 0.475 m; ~1 cm per step
   sweeps_per_set: 4          # alternating +z/-z sweeps per set, all at one tilt angle
