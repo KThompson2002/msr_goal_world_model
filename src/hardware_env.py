@@ -8,12 +8,14 @@ Hardware environments for closed-loop training on real robots.
 - Built through :func:`src.remote_env.make_hardware_env`, and served to a
   remote trainer by ``src/env_server.py``.
 
-Each ``step`` holds the action for a fixed ``action_dt`` and then commands
-zero, so one action is always the same displacement regardless of how long
-planning takes. A timer republishes the current command (zeros between steps)
-at ``publish_hz`` so ee_velocity's 0.25 s watchdog never fires mid-action and
-the cbf_filter plane hold keeps its latch and integral term. The node is spun
-by its own executor thread; callers must not spin it.
+``step`` switches the command and returns immediately: each action runs until
+the next ``step``, so its duration is the caller's loop period. Capture the
+frame for an action (``render``) right before sending it. A timer republishes
+the current command at ``publish_hz`` so ee_velocity's 0.25 s watchdog never
+fires mid-action and the cbf_filter plane hold keeps its latch and integral
+term. Because that keepalive would otherwise defeat the watchdog, the timer
+zeroes any command older than ``max_hold`` (stalled trainer, dropped link).
+The node is spun by its own executor thread; callers must not spin it.
 
 Author: Kyle Thompson
 """
@@ -38,7 +40,8 @@ class StretchHardwareEnv(Node):
     Args:
         plane: cbf_filter motion plane, ``'yz'`` or ``'xy'``. Must match the
             ``plane:=`` the cbf_filter was launched with.
-        action_dt: Seconds each action is held before commanding zero.
+        max_hold: Safety limit in seconds: a command not replaced by a new
+            ``step`` within this time is zeroed.
         max_speed: Per-axis action clip in m/s. Keep <= 0.1; ee_velocity
             uniformly scales joint velocities down above roughly that.
         publish_hz: Command republish rate (INTEGRATION.md recommends 10-30 Hz).
@@ -48,14 +51,14 @@ class StretchHardwareEnv(Node):
     """
     AXES = {'yz': ('y', 'z'), 'xy': ('x', 'y')}
 
-    def __init__(self, plane='yz', action_dt=0.2, max_speed=0.05, publish_hz=20.0,
+    def __init__(self, plane='yz', max_hold=0.5, max_speed=0.05, publish_hz=20.0,
                  camera='/dev/video2', image_size=64, ready_timeout=10.0):
         super().__init__('stretch_hardware_env')
         if plane not in self.AXES:
             raise ValueError(f"plane must be 'yz' or 'xy', got '{plane}'")
         self.plane = plane
         self.axes = self.AXES[plane]
-        self.action_dt = float(action_dt)
+        self.max_hold = float(max_hold)
         self.image_size = int(image_size)
 
         # Action space: in-plane EE velocity in base_link
@@ -71,6 +74,7 @@ class StretchHardwareEnv(Node):
         # publishing so a stale command can't be sent after step() changes it.
         self._lock = threading.Lock()
         self._cmd = np.zeros(2, dtype=np.float32)
+        self._cmd_time = time.monotonic()   # when the current command was set
         self._publishing = True
 
         self.cmd_pub = self.create_publisher(RelativeMove, '/velocity_pub/vel_command', 10)
@@ -102,12 +106,16 @@ class StretchHardwareEnv(Node):
                 raise RuntimeError('No TF base_link -> link_grasp_center -- is ee_velocity running?')
             time.sleep(0.1)
         self.get_logger().info(f'Stretch env ready ({self.plane} plane, '
-                               f'action_dt={self.action_dt}s)')
+                               f'max_hold={self.max_hold}s)')
 
     def _publish_cmd(self):
         with self._lock:
             if not self._publishing:
                 return
+            if (np.any(self._cmd != 0.0)
+                    and time.monotonic() - self._cmd_time > self.max_hold):
+                self._cmd = np.zeros(2, dtype=np.float32)
+                self.get_logger().warn(f'No new action within max_hold={self.max_hold}s; stopping')
             msg = RelativeMove()
             setattr(msg, 'd' + self.axes[0], float(self._cmd[0]))
             setattr(msg, 'd' + self.axes[1], float(self._cmd[1]))
@@ -117,6 +125,7 @@ class StretchHardwareEnv(Node):
         """Set the command and publish it immediately rather than on the next tick."""
         with self._lock:
             self._cmd = np.asarray(action, dtype=np.float32)
+            self._cmd_time = time.monotonic()
         self._publish_cmd()
 
     def _ee_position(self):
@@ -129,15 +138,14 @@ class StretchHardwareEnv(Node):
 
     def step(self, action):
         """
-        Hold the in-plane EE velocity ``action`` for ``action_dt``, then stop.
+        Start commanding the in-plane EE velocity ``action`` and return
+        immediately; it runs until the next ``step`` (or ``max_hold``).
 
         Returns:
             obs (EE position in base_link), reward, done, truncated, info
         """
         a = np.clip(action, self.action_space.low, self.action_space.high).astype(np.float32)
         self._set_cmd(a)
-        time.sleep(self.action_dt)
-        self._set_cmd(np.zeros(2))
         return self._get_observation(), 0.0, False, False, {}
 
     def reset(self):

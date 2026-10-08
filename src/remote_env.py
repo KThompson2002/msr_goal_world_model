@@ -8,9 +8,10 @@ ROS-free entry point for hardware envs, plus the remote env client.
   interface as :class:`src.hardware_env.StretchHardwareEnv`; every call is one
   blocking request/response over a ``multiprocessing.connection`` socket.
 
-Robot-side timing stays on the server: ``step`` holds the action for
-``action_dt`` locally and leaves the arm stopped, so network latency only adds
-to planning time, and a dropped connection leaves the robot stopped.
+``step`` returns as soon as the server has switched the command; the action
+runs until the next ``step``. The server zeroes any command older than
+``max_hold`` and stops the arm when the client disconnects, so a stalled or
+dropped trainer leaves the robot stopped.
 
 Typical setup (env server on the laptop, trainer on the GPU server)::
 
@@ -35,6 +36,12 @@ import numpy as np
 DEFAULT_HOST = '127.0.0.1'
 DEFAULT_PORT = 6000
 REMOTE_KEYS = ('host', 'port', 'connect_timeout')   # client-only config keys
+TRAINER_KEYS = ('control_period',)                  # read by the trainer/scan, not the env
+
+
+def control_period(hw_cfg):
+    """Minimum seconds between actions (the trainer and scan wait out the rest)."""
+    return float((hw_cfg or {}).get('control_period', 0.0))
 
 
 def get_authkey():
@@ -61,6 +68,8 @@ def make_hardware_env(hw_cfg=None):
     hw_cfg = dict(hw_cfg or {})
     robot = hw_cfg.pop('robot', 'wx200')
     remote_cfg = {k: hw_cfg.pop(k) for k in REMOTE_KEYS if k in hw_cfg}
+    for k in TRAINER_KEYS:
+        hw_cfg.pop(k, None)
     if robot == 'remote':
         return RemoteHardwareEnv(**remote_cfg)
     if robot == 'stretch':
@@ -104,7 +113,7 @@ class RemoteHardwareEnv:
         self._conn = self._connect(connect_timeout)
 
         spec = self._call('spec', timeout=10.0)
-        self.action_dt = spec['action_dt']
+        self.max_hold = spec['max_hold']
         self.plane = spec['plane']
         self.action_space = type('', (), {})()
         self.action_space.low = np.asarray(spec['low'], dtype=np.float32)
@@ -114,7 +123,7 @@ class RemoteHardwareEnv:
         self.action_space.sample = lambda: np.random.uniform(
             self.action_space.low, self.action_space.high).astype(np.float32)
         self._logger.info(f'connected to env server at {host}:{port} '
-                          f'({self.plane} plane, action_dt={self.action_dt}s)')
+                          f'({self.plane} plane, max_hold={self.max_hold}s)')
 
     def _connect(self, timeout):
         deadline = time.time() + timeout
@@ -149,9 +158,8 @@ class RemoteHardwareEnv:
         return self._call('reset', timeout=60.0)
 
     def step(self, action):
-        """Hold ``action`` for ``action_dt`` on the robot side, then stop."""
-        return self._call('step', timeout=self.action_dt + 10.0,
-                          action=np.asarray(action, dtype=np.float32))
+        """Start ``action`` on the robot; it runs until the next ``step``."""
+        return self._call('step', timeout=10.0, action=np.asarray(action, dtype=np.float32))
 
     def render(self):
         """Latest RGB frame from the robot-side camera, or None if the read failed."""

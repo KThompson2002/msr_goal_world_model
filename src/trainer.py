@@ -780,7 +780,7 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
 import matplotlib.pyplot as plt
 import cv2
 # ROS-free: rclpy is imported only when the configured env runs ROS in-process
-from src.remote_env import make_hardware_env, uses_ros
+from src.remote_env import control_period, make_hardware_env, uses_ros
 class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
     """
     Closed-loop trainer for real-world hardware experiments that selects actions
@@ -798,6 +798,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         self.stop_requested = False
         hw_cfg = config.get('hardware')
         self.uses_ros = uses_ros(hw_cfg)
+        self.control_period = control_period(hw_cfg)
         if self.uses_ros:
             import rclpy
             # gen_scan.py may have initialized rclpy already when generating the
@@ -935,57 +936,55 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         self._init_cem_mu_sig()
         mu = self.init_control.clone()
         sigma = self.sigma.clone()
+        last_send = None
+        # No hold: each action runs until the next one is sent, so the arm keeps
+        # executing the previous action while the next is planned. frame_buffer[k]
+        # is captured right before act_buffer[k] starts, making frame k+1 its result.
+        # Each action lasts max(control_period, planning time); keep control_period
+        # above the CEM time so every action (random, CEM, scan) has the same length.
         while idx < self.num_rollout_steps and not self.stop_requested and self._ros_ok():
 
-            # Get current frame from robot
-            curr_img = self.env.render()  # Returns (C, H, W)
-            if curr_img is None:
-                self.env.get_logger().warn("Failed to get image from robot")
-                continue
-
-            if len(frame_buffer) == 0 and epoch > self.epochs_warmup:
-                for _ in range(self.past_length):
-                    # frame_buffer.append(self.env.render().to(torch.float32))
-                    frame_buffer.append(process_image(self.env.render(),
-                                                      self.evaluator.dataset_name).permute(2, 0, 1))
-
-            # Select action: random during warmup, informative after
+            # Select action: random during warmup (and for the very first action),
+            # informative after. The planner sees the latest frames, padded with the
+            # oldest one while the rollout is shorter than past_length.
             tic = time.time()
-            # Changing epoch == self.epoch_warmup to epoch <= self.epoch_warmup
-            if epoch == self.epochs_warmup or len(frame_buffer) < self.past_length:
-                if epoch > self.epochs_warmup:
-                    print(f'Initializing with random actions.')
-                else:
-                    self.env.get_logger().info(f'Using random action selection for warmup epoch {epoch}. \n')
+            if epoch == self.epochs_warmup or len(frame_buffer) == 0:
+                if idx == 0 and len(act_buffer) == 0:
+                    self.env.get_logger().info(f'Random action selection (epoch {epoch}).')
                 act = torch.from_numpy(self.env.action_space.sample()).to(self.device)
             else:
-                self.env.get_logger().info(f'Switching to informative action selection. \n')
-                mu, cost, sigma = self._select_information_action(frame_buffer)
-                # act = act[0]
+                plan_frames = frame_buffer[-self.past_length:]
+                plan_frames = [plan_frames[0]] * (self.past_length - len(plan_frames)) + plan_frames
+                # Warm-start CEM from the previous step's shifted plan
+                mu, cost, sigma = self._select_information_action(plan_frames, mu=mu, sigma=sigma)
                 act = mu[0].clone()
                 if idx == 0:
-                    tic2 = time.time()
-                    print(f"CEM planning took {(tic2 - tic):.3f}s per action")
+                    print(f"CEM planning took {(time.time() - tic):.3f}s per action")
+
+            # Wait out the rest of the control period, then capture the frame
+            # for this action right before it starts
+            if last_send is not None:
+                time.sleep(max(0.0, last_send + self.control_period - time.time()))
+            img = self.env.render()
+            if img is None:
+                self.env.get_logger().warn("Failed to get image from robot; stopping and restarting the window")
+                self.env.step(np.zeros(self.action_dim))
+                frame_buffer, act_buffer = [], []
+                continue
 
             # Send action to robot
-            env_act = act.cpu().detach().numpy()
-            self.env.step(env_act)
-            act_buffer.append(act)
-
-            # Small delay for robot to execute
-            # rospy.sleep(0.05)
-            # Get next frame
-            next_img = self.env.render()
-            if next_img is None:
-                self.env.get_logger().warn("Failed to get next image from robot")
-                continue
+            self.env.step(act.cpu().detach().numpy())
+            now = time.time()
+            if last_send is not None:
+                ctrl_freq.append(now - last_send)
+            last_send = now
 
             # Slide buffer
             if len(frame_buffer) == self.past_length + self.pred_length:
                 frame_buffer.pop(0)
                 act_buffer.pop(0)
-            # frame_buffer.append(next_img.to(torch.float32))
-            frame_buffer.append(process_image(next_img, self.evaluator.dataset_name).permute(2, 0, 1))
+            frame_buffer.append(process_image(img, self.evaluator.dataset_name).permute(2, 0, 1))
+            act_buffer.append(act)
 
             # Add sample to replay buffer
             if len(frame_buffer) == self.past_length + self.pred_length:
@@ -1013,12 +1012,9 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                     self._prepop_next.append(next_win)
                     self._prepop_act.append(act_add.cpu())
                 idx += 1
-            toc = time.time()
-            ctrl_freq.append(toc - tic)
-            if idx == (self.num_rollout_steps-1): # and epoch == self.epochs_warmup:
+            if idx == (self.num_rollout_steps-1) and ctrl_freq: # and epoch == self.epochs_warmup:
                 print(f"Average control frequency: {(1. / np.mean(ctrl_freq)):.3f} Hz. \nDon't forget to move the cube!")
 
-        self.env.step(np.zeros(self.action_dim))
         self.env.step(np.zeros(self.action_dim))
         if epoch == self.epochs_warmup:
             print("4 seconds to change cube position; don't reset position...")

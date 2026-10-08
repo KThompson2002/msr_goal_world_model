@@ -18,7 +18,7 @@ loss:
 # Transition model hyperparams
 trans:
   stochastic_size: 32                # Stochastic state model latent dim
-  deterministic_size: 128             # Deterministic state model latent dim
+  deterministic_size: 256             # Deterministic state model latent dim
   past_length: 3                    # Length of image history passed into encoder
   pred_length: 3                    # Length of image prediction horizon
   alpha: !!float 8e-5               # Learning rate
@@ -35,31 +35,33 @@ train:
   eval: True                 # Whether to eval model performance immediately after training
   plot_freq: 10000           # Frequency to update the plot, in timesteps
   train_ratio: 0.9           # Ratio of dataset to use for training
-  load_path: runs/hardware/hardware_stretch_0
-  eval_only: True           # Whether to only eval the model without training
+  # load_path: runs/hardware/hardware_stretch_0
+  eval_only: False           # Whether to only eval the model without training
 # Policy settings for training closed loop
 closed_loop:
   closed_loop: True                 # Whether to use closed loop training
   policy: hardware                    # What type of policy to use: conv | random | uncertainty | informative
   epochs_warmup: 0                 # >=0 seeds the buffer from train.dataset at init; epoch 0 collects random actions, informative after
   num_rollout_steps: 100          # Number of timesteps to collect in a rollout
-  plan_horizon: 6                   # Planning horizon for CEM MPC
+  plan_horizon: 12                   # Planning horizon for CEM MPC
   num_batches: 100                    # Number of batches to train on per gradient update
   buffer_capacity: 2000             # Replay buffer capacity - keeping it small just to debug
-  samples: 60                      # Number of action sequences to sample for MPC  |  May have to drop number of samples
+  samples: 100                      # Number of action sequences to sample for MPC  |  May have to drop number of samples
   elite_frac: 0.1                   # Fraction of action sequences to use as elites for CEM
-  iters: 3                          # Number of CEM iterations
+  iters: 4                          # Number of CEM iterations
   init_control: random              # Initial control sequence: zero | random | from_txt
   sigma_init: 0.05                   # Initial stddev for sampling actions (actions clip at ±max_speed)
   sigma_min: 0.01                 # Minimum stddev for sampling actions
   alpha: 0.2                       # Smoothing factor for updating action distribution
   hardware: True
 # Robot env (src/hardware_env.py). Actions are [dy, dz] m/s in base_link:
-# arm reach is -y, up is +z. Each action is held for action_dt, then zeroed.
+# arm reach is -y, up is +z. Each action runs until the next one is sent, so its
+# duration is the control loop period.
 hardware:
   robot: stretch             # stretch | wx200 | remote (trainer on the GPU server; src/env_server.py on the laptop)
   plane: yz                  # must match cbf_filter.launch.py plane:=
-  action_dt: 0.4             # s each action is held (0.05 m/s * 0.2 s = 1 cm per step)
+  control_period: 0.2        # s per action (5 Hz) for trainer and scan; must exceed CEM planning time
+  max_hold: 0.5              # s; safety stop if no new action arrives within this time
   max_speed: 0.05            # m/s per-axis action clip; ee_velocity saturates near 0.1
   publish_hz: 20.0           # command republish rate (watchdog is 0.25 s)
   camera: /dev/video2
@@ -73,7 +75,7 @@ hardware:
 # Home is the retracted/low corner (y=-0.42, z=0.845): sweeps go up/down in z
 # while each set drifts out along -y.
 scan:
-  force_new: False           # True: re-run the scan on the robot even if the .pt exists
+  force_new: True           # True: re-run the scan on the robot even if the .pt exists
   speed: 0.05                # |v| of each sweep; components stay under max_speed
   steps_per_sweep: 50        # z box is 0.475 m; ~1 cm per step
   sweeps_per_set: 4          # alternating +z/-z sweeps per set, all at one tilt angle

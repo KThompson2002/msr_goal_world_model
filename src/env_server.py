@@ -7,8 +7,8 @@ One client is served at a time; when it disconnects the server waits for the
 next one, so the trainer can be restarted without touching the robot side.
 
 The robot-side settings come from the same config's ``hardware:`` block the
-trainer uses; ``robot`` and the client-only keys (``host``/``port``/
-``connect_timeout``) are ignored here. Bind to 127.0.0.1 (default) and reach
+trainer uses; ``robot``, the client-only keys (``host``/``port``/
+``connect_timeout``) and ``control_period`` are ignored here. Bind to 127.0.0.1 (default) and reach
 the server through an SSH tunnel; see ``src/remote_env.py`` for the setup.
 
     python -m src.env_server --config configs_final/hardware_stretch_yz_0 [--port 6000]
@@ -26,7 +26,7 @@ import yaml
 from rclpy.signals import SignalHandlerOptions
 
 from src.hardware_env import StretchHardwareEnv
-from src.remote_env import DEFAULT_HOST, DEFAULT_PORT, REMOTE_KEYS, get_authkey
+from src.remote_env import DEFAULT_HOST, DEFAULT_PORT, REMOTE_KEYS, TRAINER_KEYS, get_authkey
 
 CONFIG_PATH = Path(__file__).parent.parent / "config"
 
@@ -35,7 +35,7 @@ def _spec(env):
     return {
         'low': env.action_space.low,
         'high': env.action_space.high,
-        'action_dt': env.action_dt,
+        'max_hold': env.max_hold,
         'plane': env.plane,
     }
 
@@ -84,7 +84,7 @@ def main():
     with open(CONFIG_PATH / config_file) as f:
         hw_cfg = dict(yaml.safe_load(f).get('hardware') or {})
     port = args.port or int(hw_cfg.get('port', DEFAULT_PORT))
-    for key in ('robot', *REMOTE_KEYS):
+    for key in ('robot', *REMOTE_KEYS, *TRAINER_KEYS):
         hw_cfg.pop(key, None)
 
     # Keep the ROS context alive on Ctrl-C so shutdown() can still send a zero command
@@ -102,7 +102,8 @@ def main():
                 env.get_logger().info(f'Trainer connected from {listener.last_accepted}')
                 with conn:
                     serve_client(env, conn)
-                env.get_logger().info('Trainer disconnected')
+                env.step(np.zeros(2, dtype=np.float32))   # don't leave the last action running
+                env.get_logger().info('Trainer disconnected; arm stopped')
     except KeyboardInterrupt:
         pass
     finally:

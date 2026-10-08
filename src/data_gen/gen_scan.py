@@ -75,7 +75,7 @@ def build_set_actions(set_idx, cfg):
         actions += [cfg['speed'] * act] * int(cfg['steps_per_sweep'])
     return actions
 
-from src.remote_env import make_hardware_env, uses_ros
+from src.remote_env import control_period, make_hardware_env, uses_ros
 
 def generate_scan_dataset(scan_cfg, dataset_name, past_length=3, pred_length=3, hw_cfg=None):
     """Run the raster scan on hardware and save it as a standard dataset.
@@ -98,24 +98,33 @@ def generate_scan_dataset(scan_cfg, dataset_name, past_length=3, pred_length=3, 
             rclpy.init()
     env = make_hardware_env(hw_cfg)
     action_dim = env.action_space.low.shape[0]
+    period = control_period(hw_cfg)
 
     prev_windows, act_windows, next_windows = [], [], []
     try:
         env.reset()  # 'Start' named pose
         for set_idx in range(num_sets):
             # Windows never span a reset: buffers restart every set.
-            frame_buffer = [process_image(env.render(), dataset_name)]
-            act_buffer = []
+            # step() doesn't hold, so each action runs until the next one; pace
+            # the loop at hardware.control_period, as the trainer does, so an
+            # action means the same here as in training. frame_buffer[k] is
+            # captured right before act_buffer[k] starts.
+            frame_buffer, act_buffer = [], []
             plan = build_set_actions(set_idx, cfg)
+            last_send = None
             for act in tqdm(plan, desc=f"Scan set {set_idx + 1}/{num_sets}"):
-                act_buffer.append(act)
+                if last_send is not None:
+                    time.sleep(max(0.0, last_send + period - time.time()))
+                img = process_image(env.render(), dataset_name)
                 env.step(act)
+                last_send = time.time()
 
                 # Slide frame obs history frame buffer to next image
                 if len(frame_buffer) == past_length + pred_length:
                     frame_buffer.pop(0)
                     act_buffer.pop(0)
-                frame_buffer.append(process_image(env.render(), dataset_name))
+                frame_buffer.append(img)
+                act_buffer.append(act)
 
                 # Add obs history buffer to dataset
                 if len(frame_buffer) == past_length + pred_length:
