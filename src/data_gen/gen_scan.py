@@ -34,7 +34,13 @@ With ``hardware.gripper`` the actions get a third, gripper component on the
 velocity scale; ``gripper`` picks the schedule: ``closed`` (default),
 ``open``, or ``alternate_sets`` (open on even sets, closed on odd ones). The env
 reopens the gripper when it homes, so each set first sets its gripper state and
-waits for it to settle. Recorded actions are the env's
+waits for it to settle.
+
+After the scan sets, ``teleop_demos`` keyboard-teleop demos of
+``teleop_demo_steps`` frames each are recorded into the same dataset (see
+:func:`record_teleop_demo`; run the keyboard teleop remapped to
+``hardware.teleop_topic``). Each demo starts at the first key press, and the
+arm homes between demos. Recorded actions are the env's
 ``info['action']`` (the gripper as the target in effect).
 
 Author: Kyle Thompson
@@ -64,6 +70,8 @@ DEFAULT_SCAN_CFG = {
     'progress_sign': 1.0,     # direction of progress along that axis
     'sweep_first_sign': 1.0,  # direction of the first sweep in each set
     'gripper': 'closed',      # open | closed | alternate_sets (only with hardware.gripper)
+    'teleop_demos': 0,        # keyboard-teleop demos recorded after the scan sets
+    'teleop_demo_steps': 100, # frames per teleop demo
 }
 GRIPPER_SCHEDULES = ('open', 'closed', 'alternate_sets')
 GRIPPER_SETTLE_SEC = 1.5   # wait after setting a set's gripper state, before its sweeps
@@ -97,6 +105,52 @@ def build_set_actions(set_idx, cfg, action_dim=2, gripper_scale=0.0):
 from src.remote_env import control_period, make_hardware_env, uses_ros
 from src.state_log import StateLog, log_states_enabled
 
+
+def record_teleop_demo(env, demo_idx, num_demos, num_steps, period, dataset_name,
+                       push, state_log=None, rollout=0):
+    """
+    Record one keyboard-teleop demo of ``num_steps`` frames into the dataset.
+
+    Hands the arm to the teleop (``env.set_mode('teleop')``) and starts at the
+    first key press. Paced like the scan. The action for frame k is the
+    command averaged over its period (``env.take_applied()``), known only at
+    frame k+1, so it's filled in one step late; ``push`` never uses the
+    newest action, so every window it stores is complete.
+    """
+    env.set_mode('teleop')
+    print(f"\n*** TELEOP demo {demo_idx + 1}/{num_demos}: drive with the keyboard teleop on "
+          f"the robot laptop; recording starts at the first key press ***")
+    try:
+        while not env.wait_for_teleop(10.0):
+            print(f"Waiting for teleop input (demo {demo_idx + 1}/{num_demos})...")
+        env.take_applied()   # start the action average at the first frame
+
+        frame_buffer, act_buffer = [], []
+        log_pending = False
+        last_send = None
+        for step_idx in tqdm(range(num_steps), desc=f"Teleop demo {demo_idx + 1}/{num_demos}"):
+            if last_send is not None:
+                time.sleep(max(0.0, last_send + period - time.time()))
+            raw = env.render()
+            applied = np.asarray(env.take_applied(), dtype=np.float32)
+            if act_buffer:
+                act_buffer[-1] = applied
+            if log_pending:
+                state_log.set_last_action(applied)
+            obs, _, _, _, info = env.step(None)   # read the state; the keyboard drives
+            last_send = time.time()
+            if state_log is not None:
+                # placeholder action until the next frame
+                state_log.add(raw, obs, info['action'], epoch=-1, rollout=rollout, step=step_idx,
+                              t=last_send, phase='teleop', info=info)
+                log_pending = True
+            push(frame_buffer, act_buffer, process_image(raw, dataset_name),
+                 np.asarray(info['action'], dtype=np.float32))
+        if log_pending:
+            state_log.set_last_action(env.take_applied())
+    finally:
+        env.set_mode('policy')   # also stops the arm
+
 def generate_scan_dataset(scan_cfg, dataset_name, past_length=3, pred_length=3, hw_cfg=None):
     """Run the raster scan on hardware and save it as a standard dataset.
 
@@ -124,6 +178,24 @@ def generate_scan_dataset(scan_cfg, dataset_name, past_length=3, pred_length=3, 
     dataset_dir = DATA_PATH / dataset_name.split('_')[0]
 
     prev_windows, act_windows, next_windows = [], [], []
+
+    def push(frame_buffer, act_buffer, img, act):
+        """Slide the history buffers and add the window once they're full."""
+        if len(frame_buffer) == past_length + pred_length:
+            frame_buffer.pop(0)
+            act_buffer.pop(0)
+        frame_buffer.append(img)
+        act_buffer.append(act)
+        if len(frame_buffer) == past_length + pred_length:
+            prev_windows.append(torch.stack(frame_buffer[0:past_length], dim=0))
+            next_windows.append(torch.stack(
+                frame_buffer[past_length:(past_length + pred_length)], dim=0))
+            act_windows.append(torch.stack(
+                [torch.from_numpy(a) for a in
+                 act_buffer[past_length - 1:past_length - 1 + pred_length]]
+            ))
+
+    num_demos = int(cfg['teleop_demos'])
     try:
         env.reset()  # 'Start' named pose
         for set_idx in range(num_sets):
@@ -154,33 +226,24 @@ def generate_scan_dataset(scan_cfg, dataset_name, past_length=3, pred_length=3, 
                     # obs is the EE position as the action starts, i.e. where raw was taken
                     state_log.add(raw, obs, act, epoch=-1, rollout=set_idx, step=step_idx,
                                   t=last_send, phase='scan', info=info)
-
-                # Slide frame obs history frame buffer to next image
-                if len(frame_buffer) == past_length + pred_length:
-                    frame_buffer.pop(0)
-                    act_buffer.pop(0)
-                frame_buffer.append(img)
-                act_buffer.append(act)
-
-                # Add obs history buffer to dataset
-                if len(frame_buffer) == past_length + pred_length:
-                    prev_windows.append(
-                        torch.stack(frame_buffer[0:past_length], dim=0))
-                    next_windows.append(torch.stack(
-                        frame_buffer[past_length:(past_length + pred_length)], dim=0))
-                    act_windows.append(torch.stack(
-                        [torch.from_numpy(a) for a in
-                         act_buffer[past_length - 1:past_length - 1 + pred_length]]
-                    ))
+                push(frame_buffer, act_buffer, img, act)
 
             env.step(np.zeros(action_dim, dtype=np.float32))
             if state_log is not None:
                 state_log.save(dataset_dir / f"{dataset_name}_state_log.pt")
             env.reset()
-            if set_idx < num_sets - 1:
+            if set_idx < num_sets - 1 or num_demos > 0:
                 print(f"\nSet {set_idx + 1}/{num_sets} done. "
                       f"{cfg['pause_sec']}s to reposition the object...")
                 time.sleep(float(cfg['pause_sec']))
+
+        for demo_idx in range(num_demos):
+            record_teleop_demo(env, demo_idx, num_demos, int(cfg['teleop_demo_steps']),
+                               period, dataset_name, push, state_log,
+                               rollout=num_sets + demo_idx)
+            if state_log is not None:
+                state_log.save(dataset_dir / f"{dataset_name}_state_log.pt")
+            env.reset()   # the next demo's wait for a key press is the repositioning break
     finally:
         env.shutdown()  # stop arm, release camera (or close the remote connection)
         env.destroy_node()

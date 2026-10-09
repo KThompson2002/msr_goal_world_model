@@ -54,7 +54,7 @@ closed_loop:
   sigma_min: 0.01                 # Minimum stddev for sampling actions
   alpha: 0.2                       # Smoothing factor for updating action distribution
   hardware: True
-  teleop_epochs: 5                  # epochs per teleop_cycle driven by the keyboard teleop instead of CEM; 0 disables
+  teleop_epochs: 0                  # epochs per teleop_cycle driven by the keyboard teleop instead of CEM; 0 disables (demos are in scan: instead)
   teleop_cycle: 10
   teleop_at_start: False            # False: last teleop_epochs of each cycle (5-9, 15-19, ...); True: first ones
 # Robot env (src/hardware_env.py). Actions are [dy, dz, g] in base_link: dy/dz
@@ -90,13 +90,15 @@ scan:
   speed: 0.05                # |v| of each sweep; components stay under max_speed
   steps_per_sweep: 40        # z box is 0.475 m; ~1 cm per step
   sweeps_per_set: 4          # alternating +z/-z sweeps per set, all at one tilt angle
-  num_sets: 8                # sets of sweeps; tilt angle increments between sets
+  num_sets: 4                # sets of sweeps; tilt angle increments between sets
   angle_start_deg: 4.0       # first set's tilt from the z axis toward -y
   angle_step_deg: 1.0        # tilt added after each set
   pause_sec: 10.0            # post-set break: arm homes, reposition the object
   progress_axis: 0           # progress along action[0] = dy
   progress_sign: -1.0        # extend the arm (-y)
   sweep_first_sign: 1.0      # first sweep goes up (+z) from z_min
+  teleop_demos: 10           # keyboard-teleop demos recorded after the scan sets, into the same dataset
+  teleop_demo_steps: 100     # frames per demo (20 s at control_period 0.2)
   gripper: closed            # closed | open | alternate_sets (with hardware.gripper)
 
 # env_inters = num_epochs * num_rollout_steps - # interactions collected from environment
