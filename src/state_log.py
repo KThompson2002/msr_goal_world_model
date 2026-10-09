@@ -16,7 +16,13 @@ Enabled with ``hardware.log_states: True``. Saved as a dict of tensors::
     action   (N, action_dim) float32
     epoch, rollout, step  (N,) int64
     t        (N,) float64          time.time() when the action was sent
-    phase    list[str]             'scan' | 'rollout'
+    gripper_target (N,) int64      +1 open / -1 closed target in effect, 0 without a gripper
+    finger   (N,) float32          measured joint_gripper_finger_left position (NaN if unknown)
+    phase    list[str]             'scan' | 'rollout' | 'teleop'
+
+In teleop the action for a frame is only known once its period ends, so the
+caller adds the record with a placeholder and fills it in with
+:meth:`set_last_action`.
 
 Author: Kyle Thompson
 """
@@ -38,19 +44,30 @@ class StateLog:
     def __len__(self):
         return len(self.records)
 
-    def add(self, image, ee_pos, action, epoch, rollout, step, t, phase):
-        if torch.is_tensor(action):
-            action = action.detach().cpu().numpy()
+    def add(self, image, ee_pos, action, epoch, rollout, step, t, phase, info=None):
+        info = info or {}
         self.records.append({
             'image': np.asarray(image, dtype=np.uint8).copy(),
             'ee_pos': np.asarray(ee_pos, dtype=np.float32).reshape(3),
-            'action': np.asarray(action, dtype=np.float32).copy(),
+            'action': self._as_array(action),
             'epoch': int(epoch),
             'rollout': int(rollout),
             'step': int(step),
             't': float(t),
+            'gripper_target': int(info.get('gripper_target', 0)),
+            'finger': float(info.get('finger', np.nan)),
             'phase': phase,
         })
+
+    def set_last_action(self, action):
+        """Replace the action of the most recent record."""
+        self.records[-1]['action'] = self._as_array(action)
+
+    @staticmethod
+    def _as_array(action):
+        if torch.is_tensor(action):
+            action = action.detach().cpu().numpy()
+        return np.asarray(action, dtype=np.float32).copy()
 
     def save(self, path):
         """Write the whole log to ``path``, replacing any previous save."""
@@ -67,5 +84,7 @@ class StateLog:
             'rollout': torch.tensor([x['rollout'] for x in r], dtype=torch.int64),
             'step': torch.tensor([x['step'] for x in r], dtype=torch.int64),
             't': torch.tensor([x['t'] for x in r], dtype=torch.float64),
+            'gripper_target': torch.tensor([x['gripper_target'] for x in r], dtype=torch.int64),
+            'finger': torch.tensor([x['finger'] for x in r], dtype=torch.float32),
             'phase': [x['phase'] for x in r],
         }, path)

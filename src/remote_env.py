@@ -115,6 +115,7 @@ class RemoteHardwareEnv:
         spec = self._call('spec', timeout=10.0)
         self.max_hold = spec['max_hold']
         self.plane = spec['plane']
+        self.gripper = spec.get('gripper', False)
         self.action_space = type('', (), {})()
         self.action_space.low = np.asarray(spec['low'], dtype=np.float32)
         self.action_space.high = np.asarray(spec['high'], dtype=np.float32)
@@ -123,7 +124,7 @@ class RemoteHardwareEnv:
         self.action_space.sample = lambda: np.random.uniform(
             self.action_space.low, self.action_space.high).astype(np.float32)
         self._logger.info(f'connected to env server at {host}:{port} '
-                          f'({self.plane} plane, max_hold={self.max_hold}s)')
+                          f'({self.plane} plane, max_hold={self.max_hold}s, gripper={self.gripper})')
 
     def _connect(self, timeout):
         deadline = time.time() + timeout
@@ -157,13 +158,27 @@ class RemoteHardwareEnv:
         """Home the robot (blocks for the whole homing move)."""
         return self._call('reset', timeout=60.0)
 
-    def step(self, action):
-        """Start ``action`` on the robot; it runs until the next ``step``."""
-        return self._call('step', timeout=10.0, action=np.asarray(action, dtype=np.float32))
+    def step(self, action=None):
+        """Start ``action`` on the robot; it runs until the next ``step``. None just reports."""
+        if action is not None:
+            action = np.asarray(action, dtype=np.float32)
+        return self._call('step', timeout=10.0, action=action)
 
     def render(self):
         """Latest RGB frame from the robot-side camera, or None if the read failed."""
         return self._call('render', timeout=10.0)
+
+    def set_mode(self, mode):
+        """``'policy'`` or ``'teleop'`` (see ``StretchHardwareEnv.set_mode``)."""
+        return self._call('set_mode', timeout=10.0, mode=mode)
+
+    def wait_for_teleop(self, timeout):
+        """Block until the first teleop command arrives. Returns whether it did."""
+        return self._call('wait_for_teleop', timeout=timeout + 10.0, wait_s=timeout)
+
+    def take_applied(self):
+        """Time-averaged command since the last call (see ``StretchHardwareEnv.take_applied``)."""
+        return self._call('take_applied', timeout=10.0)
 
     def shutdown(self):
         """Close this client. The server keeps running for the next connection."""

@@ -30,6 +30,13 @@ The defaults reproduce the WX200 [dx, dy] scan above. For the Stretch in the
 ``progress_sign: -1`` (extend the arm) and ``sweep_first_sign: 1`` (up first).
 The hardware env comes from the config's ``hardware:`` block.
 
+With ``hardware.gripper`` the actions get a third, gripper component on the
+velocity scale; ``gripper`` picks the schedule: ``closed`` (default),
+``open``, or ``alternate_sets`` (open on even sets, closed on odd ones). The env
+reopens the gripper when it homes, so each set first sets its gripper state and
+waits for it to settle. Recorded actions are the env's
+``info['action']`` (the gripper as the target in effect).
+
 Author: Kyle Thompson
 """
 import time
@@ -56,23 +63,35 @@ DEFAULT_SCAN_CFG = {
     'progress_axis': 0,       # action index that gets the sin(theta) progress component
     'progress_sign': 1.0,     # direction of progress along that axis
     'sweep_first_sign': 1.0,  # direction of the first sweep in each set
+    'gripper': 'closed',      # open | closed | alternate_sets (only with hardware.gripper)
 }
+GRIPPER_SCHEDULES = ('open', 'closed', 'alternate_sets')
+GRIPPER_SETTLE_SEC = 1.5   # wait after setting a set's gripper state, before its sweeps
 
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 DATA_PATH = PROJECT_ROOT / "data"
 
 
-def build_set_actions(set_idx, cfg):
-    """2D actions for one set: alternating sweeps at the set's tilt."""
+def build_set_actions(set_idx, cfg, action_dim=2, gripper_scale=0.0):
+    """
+    Actions for one set: alternating sweeps at the set's tilt. With
+    ``action_dim == 3`` a constant gripper component (+-``gripper_scale``,
+    open/closed per ``cfg['gripper']``) is appended.
+    """
     theta = np.deg2rad(cfg['angle_start_deg'] + cfg['angle_step_deg'] * set_idx)
     p_axis = int(cfg['progress_axis'])
+    if cfg['gripper'] not in GRIPPER_SCHEDULES:
+        raise ValueError(f"scan.gripper must be one of {GRIPPER_SCHEDULES}, got '{cfg['gripper']}'")
+    closed = cfg['gripper'] == 'closed' or (cfg['gripper'] == 'alternate_sets' and set_idx % 2 == 1)
     actions = []
     for sweep_idx in range(int(cfg['sweeps_per_set'])):
         sweep_sign = cfg['sweep_first_sign'] * (1.0 if sweep_idx % 2 == 0 else -1.0)
-        act = np.zeros(2, dtype=np.float32)
-        act[p_axis] = cfg['progress_sign'] * np.sin(theta)
-        act[1 - p_axis] = sweep_sign * np.cos(theta)
-        actions += [cfg['speed'] * act] * int(cfg['steps_per_sweep'])
+        act = np.zeros(action_dim, dtype=np.float32)
+        act[p_axis] = cfg['speed'] * cfg['progress_sign'] * np.sin(theta)
+        act[1 - p_axis] = cfg['speed'] * sweep_sign * np.cos(theta)
+        if action_dim == 3:
+            act[2] = -gripper_scale if closed else gripper_scale
+        actions += [act] * int(cfg['steps_per_sweep'])
     return actions
 
 from src.remote_env import control_period, make_hardware_env, uses_ros
@@ -114,19 +133,27 @@ def generate_scan_dataset(scan_cfg, dataset_name, past_length=3, pred_length=3, 
             # action means the same here as in training. frame_buffer[k] is
             # captured right before act_buffer[k] starts.
             frame_buffer, act_buffer = [], []
-            plan = build_set_actions(set_idx, cfg)
+            plan = build_set_actions(set_idx, cfg, action_dim, float(env.action_space.high[-1]))
+            if action_dim == 3:
+                # Homing reopens the gripper: set this set's gripper state before
+                # the sweeps so no frame shows it mid-motion
+                pre = np.zeros(action_dim, dtype=np.float32)
+                pre[2] = plan[0][2]
+                env.step(pre)
+                time.sleep(GRIPPER_SETTLE_SEC)
             last_send = None
             for step_idx, act in enumerate(tqdm(plan, desc=f"Scan set {set_idx + 1}/{num_sets}")):
                 if last_send is not None:
                     time.sleep(max(0.0, last_send + period - time.time()))
                 raw = env.render()
                 img = process_image(raw, dataset_name)
-                obs, *_ = env.step(act)
+                obs, _, _, _, info = env.step(act)
                 last_send = time.time()
+                act = np.asarray((info or {}).get('action', act), dtype=np.float32)
                 if state_log is not None:
                     # obs is the EE position as the action starts, i.e. where raw was taken
                     state_log.add(raw, obs, act, epoch=-1, rollout=set_idx, step=step_idx,
-                                  t=last_send, phase='scan')
+                                  t=last_send, phase='scan', info=info)
 
                 # Slide frame obs history frame buffer to next image
                 if len(frame_buffer) == past_length + pred_length:

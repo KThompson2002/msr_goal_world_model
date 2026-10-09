@@ -37,6 +37,7 @@ def _spec(env):
         'high': env.action_space.high,
         'max_hold': env.max_hold,
         'plane': env.plane,
+        'gripper': env.gripper,
     }
 
 
@@ -46,9 +47,16 @@ def _handle(env, method, kwargs):
     if method == 'reset':
         return env.reset()
     if method == 'step':
-        return env.step(np.asarray(kwargs['action'], dtype=np.float32))
+        action = kwargs.get('action')
+        return env.step(None if action is None else np.asarray(action, dtype=np.float32))
     if method == 'render':
         return env.render()
+    if method == 'set_mode':
+        return env.set_mode(kwargs['mode'])
+    if method == 'wait_for_teleop':
+        return env.wait_for_teleop(kwargs['wait_s'])
+    if method == 'take_applied':
+        return env.take_applied()
     raise ValueError(f'unknown method {method!r}')
 
 
@@ -102,7 +110,7 @@ def main():
                 env.get_logger().info(f'Trainer connected from {listener.last_accepted}')
                 with conn:
                     serve_client(env, conn)
-                env.step(np.zeros(2, dtype=np.float32))   # don't leave the last action running
+                env.set_mode('policy')   # stops the arm: don't leave the last action running
                 env.get_logger().info('Trainer disconnected; arm stopped')
     except KeyboardInterrupt:
         pass

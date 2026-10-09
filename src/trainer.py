@@ -827,9 +827,18 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                     print("I'm guessing we're at reset already...")
                     self.start_now = True
         self.action_dim = self.env.action_space.low.shape[0]
+        if self.model.control_size != self.action_dim:
+            raise ValueError(f'trans.control_size is {self.model.control_size} but the hardware env '
+                             f'has {self.action_dim}D actions (hardware.gripper adds one)')
 
         # Re-env is set
         self.closed_cfg = config.get('closed_loop', {})
+        # Teleop schedule: teleop_epochs of every teleop_cycle epochs are driven
+        # by the keyboard teleop instead of CEM (the last ones of each cycle, or
+        # the first ones with teleop_at_start)
+        self.teleop_epochs = int(self.closed_cfg.get('teleop_epochs', 0))
+        self.teleop_cycle = int(self.closed_cfg.get('teleop_cycle', 10))
+        self.teleop_at_start = bool(self.closed_cfg.get('teleop_at_start', False))
         self.uses_rssm = hasattr(self.model, 'rssm_step') and hasattr(self.model, 'post')
         self.epochs_warmup = config['closed_loop'].get('epochs_warmup', 3)
         self.num_action_samples = self.closed_cfg.get('samples', 100)
@@ -924,9 +933,39 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         }, out_path)
         print(f"Saved training dataset: {out_path}")
 
+    def _action_mode(self, epoch):
+        """'random' (warmup epoch), 'teleop' (scheduled teleop epochs) or 'cem'."""
+        if epoch == self.epochs_warmup:
+            return 'random'
+        if self.teleop_epochs > 0:
+            pos = epoch % self.teleop_cycle
+            in_block = (pos < self.teleop_epochs if self.teleop_at_start
+                        else pos >= self.teleop_cycle - self.teleop_epochs)
+            if in_block:
+                return 'teleop'
+        return 'cem'
+
+    def _start_teleop(self, epoch):
+        """Hand the arm to the keyboard teleop; returns once the operator starts driving."""
+        self.env.set_mode('teleop')
+        print(f"\n*** TELEOP epoch {epoch}: drive with the keyboard teleop on the robot laptop; "
+              f"the rollout starts at the first key press ***")
+        while not self.stop_requested and self._ros_ok():
+            if self.env.wait_for_teleop(10.0):
+                break
+            print(f"Waiting for teleop input (epoch {epoch})...")
+        self.env.take_applied()   # start the action average at the first frame
+
     def collect_rollouts(self, epoch):
         """
-        Collect observations and save them to replay buffer
+        Collect observations and save them to replay buffer.
+
+        The action source depends on the epoch (:meth:`_action_mode`): random,
+        CEM, or the keyboard teleop. Recorded actions are the env's
+        ``info['action']`` (gripper as the binarized target in effect). In
+        teleop the action for frame k is the command averaged over its period,
+        known only at frame k+1, so it's filled in one step late; windows never
+        use the newest action, so every stored window is complete.
         """
         self.model.eval()
         frame_buffer = []
@@ -934,14 +973,19 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         idx = 0
         ctrl_freq = []
         # self.current_epoch = epoch  # read by beta_goal() inside rollout_info_gain_decoded_batch
-        if epoch == self.epochs_warmup:
-            print("Random actions for warmup...")
+        mode = self._action_mode(epoch)
+        print(f"Epoch {epoch} rollout: {mode} actions")
+        teleop = mode == 'teleop'
+        if teleop:
+            self._start_teleop(epoch)
 
         self._init_cem_mu_sig()
         mu = self.init_control.clone()
         sigma = self.sigma.clone()
         last_send = None
         num_sent = 0   # actions sent this rollout (state log step index)
+        log_pending = False   # teleop: last state log record still needs its action
+        cem_times = []
         # No hold: each action runs until the next one is sent, so the arm keeps
         # executing the previous action while the next is planned. frame_buffer[k]
         # is captured right before act_buffer[k] starts, making frame k+1 its result.
@@ -949,44 +993,58 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         # above the CEM time so every action (random, CEM, scan) has the same length.
         while idx < self.num_rollout_steps and not self.stop_requested and self._ros_ok():
 
-            # Select action: random during warmup (and for the very first action),
-            # informative after. The planner sees the latest frames, padded with the
-            # oldest one while the rollout is shorter than past_length.
+            # Select action: random for the warmup epoch and the very first CEM
+            # action, CEM after that. The planner sees the latest frames, padded
+            # with the oldest one while the rollout is shorter than past_length.
+            # Teleop actions are measured below instead.
             tic = time.time()
-            if epoch == self.epochs_warmup or len(frame_buffer) == 0:
-                if idx == 0 and len(act_buffer) == 0:
-                    self.env.get_logger().info(f'Random action selection (epoch {epoch}).')
+            act = None
+            if mode == 'random' or (mode == 'cem' and len(frame_buffer) == 0):
                 act = torch.from_numpy(self.env.action_space.sample()).to(self.device)
-            else:
+            elif mode == 'cem':
                 plan_frames = frame_buffer[-self.past_length:]
                 plan_frames = [plan_frames[0]] * (self.past_length - len(plan_frames)) + plan_frames
                 # Warm-start CEM from the previous step's shifted plan
                 mu, cost, sigma = self._select_information_action(plan_frames, mu=mu, sigma=sigma)
                 act = mu[0].clone()
-                if idx == 0:
-                    print(f"CEM planning took {(time.time() - tic):.3f}s per action")
+                cem_times.append(time.time() - tic)
 
             # Wait out the rest of the control period, then capture the frame
             # for this action right before it starts
             if last_send is not None:
                 time.sleep(max(0.0, last_send + self.control_period - time.time()))
             img = self.env.render()
+            if teleop:
+                # Command averaged over the period that just ended = previous frame's action
+                applied = torch.from_numpy(self.env.take_applied()).to(self.device)
+                if act_buffer:
+                    act_buffer[-1] = applied
+                if log_pending:
+                    self.state_log.set_last_action(applied)
+                    log_pending = False
             if img is None:
                 self.env.get_logger().warn("Failed to get image from robot; stopping and restarting the window")
-                self.env.step(np.zeros(self.action_dim))
+                if not teleop:
+                    self.env.step(np.zeros(self.action_dim))
                 frame_buffer, act_buffer = [], []
                 continue
 
-            # Send action to robot
-            obs, *_ = self.env.step(act.cpu().detach().numpy())
+            # Send action to robot (teleop: just read the state)
+            obs, _, _, _, info = self.env.step(None if teleop else act.cpu().detach().numpy())
             now = time.time()
             if last_send is not None:
                 ctrl_freq.append(now - last_send)
             last_send = now
+            # Record the command in effect (gripper binarized). Teleop: placeholder
+            # until the next frame.
+            if 'action' in (info or {}):   # legacy WX200 env: keep the sampled action
+                act = torch.as_tensor(info['action'], dtype=torch.float32, device=self.device)
             if self.state_log is not None:
                 # obs is the EE position as the action starts, i.e. where img was taken
                 self.state_log.add(img, obs, act, epoch=epoch, rollout=self.num_logged_rollouts,
-                                   step=num_sent, t=now, phase='rollout')
+                                   step=num_sent, t=now, phase='teleop' if teleop else 'rollout',
+                                   info=info)
+                log_pending = teleop
             num_sent += 1
 
             # Slide buffer
@@ -1023,9 +1081,16 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                     self._prepop_act.append(act_add.cpu())
                 idx += 1
             if idx == (self.num_rollout_steps-1) and ctrl_freq: # and epoch == self.epochs_warmup:
-                print(f"Average control frequency: {(1. / np.mean(ctrl_freq)):.3f} Hz. \nDon't forget to move the cube!")
+                print(f"Average control frequency ({mode}): {(1. / np.mean(ctrl_freq)):.3f} Hz. \nDon't forget to move the cube!")
 
-        self.env.step(np.zeros(self.action_dim))
+        if cem_times:
+            print(f"CEM planning took {np.mean(cem_times):.3f}s per action on average")
+        if teleop:
+            if log_pending:
+                self.state_log.set_last_action(self.env.take_applied())
+            self.env.set_mode('policy')   # also stops the arm
+        else:
+            self.env.step(np.zeros(self.action_dim))
         if self.state_log is not None:
             self.num_logged_rollouts += 1
             self.state_log.save(Path(self.config['run_path']) / "state_log.pt")
