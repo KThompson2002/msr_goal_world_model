@@ -71,6 +71,8 @@ class StretchHardwareEnv(Node):
         publish_hz: Command republish rate (INTEGRATION.md recommends 10-30 Hz).
         camera: OpenCV device for the observation camera.
         image_size: Side length of the square RGB frame ``render`` returns.
+        camera_resolution: ``[height, width]`` to request from the camera, or
+            None for its default. This is what ``render(native=True)`` returns.
         ready_timeout: Seconds to wait for the home service and EE TF at startup.
         gripper: Add the gripper action component (action becomes 3D).
         gripper_dwell: Seconds after a gripper flip during which further flips
@@ -83,7 +85,7 @@ class StretchHardwareEnv(Node):
     MODES = ('policy', 'teleop')
 
     def __init__(self, plane='yz', max_hold=0.5, max_speed=0.05, publish_hz=20.0,
-                 camera='/dev/video2', image_size=64, ready_timeout=10.0,
+                 camera='/dev/video2', image_size=64, camera_resolution=None, ready_timeout=10.0,
                  gripper=False, gripper_dwell=1.0, gripper_settle=1.0,
                  teleop_topic='/teleop/vel_command', teleop_hold=0.25):
         super().__init__('stretch_hardware_env')
@@ -142,6 +144,12 @@ class StretchHardwareEnv(Node):
         self.camera = cv2.VideoCapture(camera)
         if self.camera.isOpened():
             self.camera.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            if camera_resolution is not None:
+                self.camera.set(cv2.CAP_PROP_FRAME_HEIGHT, int(camera_resolution[0]))
+                self.camera.set(cv2.CAP_PROP_FRAME_WIDTH, int(camera_resolution[1]))
+            self.get_logger().info(
+                f'Camera {camera}: {int(self.camera.get(cv2.CAP_PROP_FRAME_WIDTH))}x'
+                f'{int(self.camera.get(cv2.CAP_PROP_FRAME_HEIGHT))} native')
         else:
             self.get_logger().error(f"Failed to open camera {camera}")
 
@@ -302,18 +310,40 @@ class StretchHardwareEnv(Node):
                 a.append(self._grip_target * self.max_speed)
             return np.asarray(a, dtype=np.float32)
 
+    def _call_home(self, timeout=35.0, retry_every=3.0):
+        """
+        Call ``/cbf_filter/home`` and return the first definitive response (None on timeout).
+
+        A service response can be dropped (DDS race: the server's response writer
+        not yet matched to this client), leaving the call hanging although
+        homing finished. So the request is re-sent every ``retry_every`` s while
+        no definitive answer has arrived: during a homing move cbf_filter answers
+        'already homing' at once (ignored here, the original call is still
+        pending), and once home a new call completes immediately.
+        """
+        futures = []
+        deadline = time.time() + timeout
+        next_send = 0.0
+        while time.time() < deadline:
+            if time.time() >= next_send:
+                if futures:
+                    self.get_logger().warn('No answer from /cbf_filter/home yet; re-sending the request')
+                futures.append(self.home_cli.call_async(Trigger.Request()))
+                next_send = time.time() + retry_every
+            for fut in futures:
+                # The executor thread completes the futures; don't spin here.
+                if fut.done() and fut.result() is not None and fut.result().message != 'already homing':
+                    return fut.result()
+            time.sleep(0.05)
+        return None
+
     def reset(self):
         """Stop, home via the blocking ``/cbf_filter/home`` service, then open the gripper."""
         with self._lock:
             self._cmd = np.zeros(2, dtype=np.float32)
             self._publishing = False   # no stale commands once homing ends
         try:
-            fut = self.home_cli.call_async(Trigger.Request())
-            # The executor thread completes the future; don't spin here.
-            deadline = time.time() + 35.0
-            while not fut.done() and time.time() < deadline:
-                time.sleep(0.05)
-            res = fut.result() if fut.done() else None
+            res = self._call_home()
         finally:
             with self._lock:
                 self._publishing = True
@@ -329,14 +359,19 @@ class StretchHardwareEnv(Node):
                 self._grip_time = -np.inf   # settled: the next flip needn't wait out the dwell
         return self._get_observation(), {}
 
-    def render(self):
-        """Latest camera frame as an RGB ``(image_size, image_size, 3)`` uint8 array."""
+    def render(self, native=False):
+        """
+        Latest camera frame as an RGB uint8 array: ``(image_size, image_size, 3)``,
+        or the camera's full ``(H, W, 3)`` frame with ``native=True``.
+        """
         self.camera.grab()   # drop the frame buffered during the hold
         ret, frame = self.camera.read()
         if not ret:
             self.get_logger().warn("Failed to read frame from camera")
             return None
         frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        if native:
+            return frame_rgb
         return cv2.resize(frame_rgb, (self.image_size, self.image_size))
 
     def _get_observation(self):

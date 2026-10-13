@@ -164,9 +164,19 @@ class RemoteHardwareEnv:
             action = np.asarray(action, dtype=np.float32)
         return self._call('step', timeout=10.0, action=action)
 
-    def render(self):
-        """Latest RGB frame from the robot-side camera, or None if the read failed."""
-        return self._call('render', timeout=10.0)
+    def render(self, native=False):
+        """
+        Latest RGB frame from the robot-side camera, or None if the read failed.
+        ``native=True`` returns the full camera frame (sent PNG-encoded).
+        """
+        if not native:
+            return self._call('render', timeout=10.0)
+        png = self._call('render', timeout=10.0, native=True)
+        if png is None:
+            return None
+        import cv2
+        frame = cv2.imdecode(np.frombuffer(png, dtype=np.uint8), cv2.IMREAD_COLOR)
+        return cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
 
     def set_mode(self, mode):
         """``'policy'`` or ``'teleop'`` (see ``StretchHardwareEnv.set_mode``)."""

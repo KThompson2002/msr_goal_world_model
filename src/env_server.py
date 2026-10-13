@@ -20,6 +20,7 @@ import traceback
 from multiprocessing.connection import Listener
 from pathlib import Path
 
+import cv2
 import numpy as np
 import rclpy
 import yaml
@@ -50,7 +51,16 @@ def _handle(env, method, kwargs):
         action = kwargs.get('action')
         return env.step(None if action is None else np.asarray(action, dtype=np.float32))
     if method == 'render':
-        return env.render()
+        if not kwargs.get('native', False):
+            return env.render()
+        # Full frames are ~1 MB raw; PNG is lossless and several times smaller
+        frame = env.render(native=True)
+        if frame is None:
+            return None
+        ok, buf = cv2.imencode('.png', cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
+        if not ok:
+            raise RuntimeError('PNG encoding of the camera frame failed')
+        return buf.tobytes()
     if method == 'set_mode':
         return env.set_mode(kwargs['mode'])
     if method == 'wait_for_teleop':
