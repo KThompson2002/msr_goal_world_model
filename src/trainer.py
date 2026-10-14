@@ -64,10 +64,15 @@ class BaseTrainer():
         prints: Whether to print the closed-loop training stats banner.
     """
     def __init__(self, dataset, model, config, device, prints=True):
-        # Split into training and test sets
-        train_size = int(len(dataset) * config['train']['train_ratio'])
-        test_size = len(dataset) - train_size
-        self.dataset, test_dataset = torch.utils.data.random_split(dataset, [train_size, test_size])
+        # Split into training and test sets: by episode for episode libraries
+        # (overlapping windows of one episode would leak across a random split)
+        if hasattr(dataset, 'episode_split'):
+            self.dataset, test_dataset = dataset.episode_split()
+            train_size, test_size = len(self.dataset), len(test_dataset)
+        else:
+            train_size = int(len(dataset) * config['train']['train_ratio'])
+            test_size = len(dataset) - train_size
+            self.dataset, test_dataset = torch.utils.data.random_split(dataset, [train_size, test_size])
 
         self.num_epochs = config['train']['num_epochs']
         self.batch_size = config['train']['batch_size']

@@ -1,0 +1,123 @@
+# Closed-loop hardware training seeded from an episode library (src/collect.py).
+# Runs to runs/hardware/hardware_teleop_<seed> (run dir = 2nd token of this
+# file's name + seed; give each architecture variant its own 2nd token).
+# Config
+seed: 0
+# Encoder/Decoder
+vae:
+  enc_latent_size: 256
+  enc_kernel_size: 3
+  dec_kernel_size: 4
+  stride: 2
+  pad: 1
+# Loss hyperparams
+loss:
+  loss_type: rssm         # Loss type to use: mse | uncertainty  # TODO: Change this setup for rssm
+  image_loss: mse                   # Image reconstruction loss type: mse | nll
+  recon_mult: !!float 1e3           # MSE Reconstruction loss multiplier
+  beta: !!float 7e-5               # Standard Gaussian KL multiplier
+  lambda: !!float 1e-3              # Transition KL multiplier
+  kld_anneal_mode: linear           # Beta annealing mode: const | linear
+# Transition model hyperparams
+trans:
+  stochastic_size: 32                # Stochastic state model latent dim
+  deterministic_size: 256             # Deterministic state model latent dim
+  past_length: 3                    # Length of image history passed into encoder
+  pred_length: 3                    # Length of image prediction horizon
+  alpha: !!float 8e-5               # Learning rate
+  weight_decay: !!float 1e-4        # Adam optimizer weight decay
+  control_size: 3                   # [dy, dz, gripper]; 2 drops the gripper field from the library actions
+# Training data: episode libraries recorded with src/collect.py (src/dataset.py
+# SequenceDataset). Windows are built at load time from trans:/data: below, so
+# the same recordings serve any past/pred length, image size or control size.
+data:
+  libraries:
+    - name: stretch_yz_3hz_v1        # data/hardware/stretch_yz_3hz_v1/ (rsync it from the laptop)
+      # sources: [teleop]            # optional: only these sources (teleop | scan | random)
+      # episodes: [0, 1, 2]          # optional: only these manifest positions
+  image_size: 64                    # must equal hardware.image_size until the control loop uses src/preprocess.py
+  crop: null                        # [y0, y1, x0, x1] in native pixels; must stay null for now (same reason)
+  interpolation: linear             # linear matches env.render(); area once the control loop uses preprocess
+  frame_skip: 1                     # model step = recorded step * frame_skip; must match hardware.control_period
+  test_fraction: 0.0                # held-out episodes; 0 in closed loop (eval is on the robot), so every demo seeds the buffer
+# Training settings
+train:
+  dataset: hardware_stretch_yz_3hz_v1   # Run name only with a data: block (leading 'hardware' token is the env name)
+  batch_size: 128
+  num_epochs: 100             # Normally 100
+  device: cuda:0             # cpu | cuda:0 | cuda:1 | cuda:2
+  render: False              # Whether to render live interactive training plot, or simply save after training is finished
+  save: True                 # Whether to save final trained model and training plot
+  eval: True                 # Whether to eval model performance immediately after training
+  plot_freq: 10000           # Frequency to update the plot, in timesteps
+  train_ratio: 0.9           # Only used without a data: block (data.test_fraction replaces it)
+  # load_path: runs/hardware/hardware_teleop_0
+  eval_only: False           # Whether to only eval the model without training
+# Policy settings for training closed loop
+closed_loop:
+  closed_loop: True                 # Whether to use closed loop training
+  policy: hardware                    # What type of policy to use: conv | random | uncertainty | informative
+  epochs_warmup: 0                 # >=0 seeds the buffer with the library's training windows at init; epoch 0 collects random actions, informative after
+  num_rollout_steps: 100          # Number of timesteps to collect in a rollout
+  plan_horizon: 12                   # Planning horizon for CEM MPC
+  num_batches: 100                    # Number of batches to train on per gradient update
+  buffer_capacity: 2000             # Replay buffer capacity; library windows are overwritten once rollouts fill it
+  samples: 100                      # Number of action sequences to sample for MPC  |  May have to drop number of samples
+  elite_frac: 0.1                   # Fraction of action sequences to use as elites for CEM
+  iters: 4                          # Number of CEM iterations
+  init_control: random              # Initial control sequence: zero | random | from_txt
+  sigma_init: 0.05                   # Initial stddev for sampling actions (actions clip at ±max_speed)
+  sigma_min: 0.01                 # Minimum stddev for sampling actions
+  alpha: 0.2                       # Smoothing factor for updating action distribution
+  hardware: True
+  teleop_epochs: 0                  # epochs per teleop_cycle driven by the keyboard teleop instead of CEM; 0 disables
+  teleop_cycle: 10
+  teleop_at_start: False            # False: last teleop_epochs of each cycle (5-9, 15-19, ...); True: first ones
+# Robot env (src/hardware_env.py). Actions are [dy, dz, g] in base_link: dy/dz
+# in m/s (arm reach is -y, up is +z), g > 0 open / g < 0 close / 0 keep, on the
+# same +-max_speed scale. Each action runs until the next one is sent, so its
+# duration is the control loop period.
+hardware:
+  robot: remote              # stretch | wx200 | remote (trainer on the GPU server; src/env_server.py on the laptop). src.collect --local forces stretch
+  plane: yz                  # must match cbf_filter.launch.py plane:=
+  control_period: 0.333      # s per action (3 Hz) for trainer and collection; must exceed CEM planning time and match the library
+  max_hold: 0.5              # s; safety stop if no new action arrives within this time
+  max_speed: 0.05            # m/s per-axis action clip; ee_velocity saturates near 0.1
+  publish_hz: 20.0           # command republish rate (watchdog is 0.25 s)
+  camera: /dev/video2
+  # camera_resolution: [480, 640]  # [H, W] requested from the camera; native frames are what the library stores
+  image_size: 64
+  log_states: True           # save each captured frame + EE [x,y,z] to run_path/state_log.pt
+  gripper: True              # adds the gripper action component (needs trans.control_size: 3)
+  gripper_dwell: 1.0         # s; gripper flips sooner than this after the last one are ignored
+  gripper_settle: 1.0        # s; reset waits this long after reopening the gripper
+  # Keyboard teleop, run remapped: keyboard_teleop --ros-args -r /velocity_pub/vel_command:=/teleop/vel_command
+  teleop_topic: /teleop/vel_command
+  teleop_hold: 0.25          # s a teleop key command stays in effect (matches the ee_velocity watchdog)
+  # Remote only: env server address as seen by the trainer (SSH tunnel end).
+  # The env server reads the robot-side keys above and ignores these.
+  host: 127.0.0.1
+  port: 6000
+# Raster scan, used by `python -m src.collect --source scan` (one episode per
+# set). With a data: block, src.main never runs it.
+# Home is the retracted/low corner (y=-0.42, z=0.845): sweeps go up/down in z
+# while each set drifts out along -y.
+scan:
+  speed: 0.05                # |v| of each sweep; components stay under max_speed
+  steps_per_sweep: 40        # z box is 0.475 m; at 3 Hz ~29 steps cover it once
+  sweeps_per_set: 4          # alternating +z/-z sweeps per set, all at one tilt angle
+  num_sets: 4                # sets of sweeps; tilt angle increments between sets
+  angle_start_deg: 4.0       # first set's tilt from the z axis toward -y
+  angle_step_deg: 1.0        # tilt added after each set
+  pause_sec: 10.0            # src.collect --auto: break between episodes
+  progress_axis: 0           # progress along action[0] = dy
+  progress_sign: -1.0        # extend the arm (-y)
+  sweep_first_sign: 1.0      # first sweep goes up (+z) from z_min
+  gripper: closed            # closed | open | alternate_sets (with hardware.gripper)
+
+# env_inters = num_epochs * num_rollout_steps - # interactions collected from environment
+    # 500 * 100 = 50,000
+# training_inters = num_batches * batch_size * num_epochs - # interactions agents trained on
+    # 100 * 128 * 500 = 6,400,000, ~6.4M
+# num_rollout_steps * num_epochs * cem_iters * samples - # iteractions collected and imagined
+    # 100 * 500 * 4 * 100 = 20,000,000, ~20M

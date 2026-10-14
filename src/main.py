@@ -22,7 +22,7 @@ from pathlib import Path
 import torch
 import yaml
 
-from src.dataset import E2CDataset
+from src.dataset import E2CDataset, SequenceDataset
 from src.model.rssm import RSSME2C
 from src.trainer import (
     ClosedLoopHardwareTrainer,
@@ -134,9 +134,10 @@ def main():
     device = torch.device(config['train']['device'])
 
     # Hardware scan dataset: generate it on the robot if missing (or forced),
-    # otherwise reuse the saved one like any other dataset.
+    # otherwise reuse the saved one like any other dataset. Not with a data:
+    # block -- episode libraries are recorded separately with src.collect.
     scan_cfg = config.get('scan')
-    if scan_cfg is not None:
+    if scan_cfg is not None and 'data' not in config:
         dataset_file = (DATA_PATH / config['train']['dataset'].split('_')[0]
                         / f"{config['train']['dataset']}.pt")
         if scan_cfg.get('force_new', False) or not dataset_file.exists():
@@ -152,15 +153,19 @@ def main():
         else:
             print(f"Reusing saved scan dataset: {dataset_file}\n")
 
-    # Dataset (also fills in derived image/control shapes)
-    print(f"Loading dataset: {config['train']['dataset']}\n")
-    dataset = E2CDataset(config)
+    # Dataset (also fills in derived image/control shapes): episode libraries
+    # with a data: block, otherwise the pre-windowed train.dataset file
+    if 'data' in config:
+        print(f"Loading episode libraries: {[l if isinstance(l, str) else l['name'] for l in config['data']['libraries']]}\n")
+        dataset = SequenceDataset(config)
+    else:
+        print(f"Loading dataset: {config['train']['dataset']}\n")
+        dataset = E2CDataset(config)
     config['vae']['in_image_shape'] = dataset.in_img_shape
     num_out_channels = config['vae']['in_image_shape'][0] // config['trans']['past_length']
     config['vae']['out_image_shape'] = (num_out_channels, *config['vae']['in_image_shape'][1:])
-    # config['trans']['control_size'] = dataset.U.shape[-1]
     if 'control_size' not in config['trans']:
-        config['trans']['control_size'] = dataset.U.shape[-1]
+        config['trans']['control_size'] = dataset.control_size
 
     # Model (from scratch or checkpoint)
     model = _build_model(config, device)
