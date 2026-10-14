@@ -28,6 +28,7 @@ from src.trainer import (
     ClosedLoopHardwareTrainer,
     ClosedLoopInformativeTrainer,
     ClosedLoopRandomTrainer,
+    HardwareOfflineTrainer,
     RSSMPretrainer,
 )
 from src.utils import build_run_path, format_time, set_seed
@@ -88,6 +89,8 @@ def _build_trainer(dataset, model, config, device):
             return ClosedLoopInformativeTrainer(dataset, model, config, device)
         if policy_type == 'hardware':
             return ClosedLoopHardwareTrainer(dataset, model, config, device)
+        if policy_type == 'hardware_offline':
+            return HardwareOfflineTrainer(dataset, model, config, device)
         raise NotImplementedError(f'Policy type "{policy_type}" not supported!')
     return RSSMPretrainer(dataset, model, config, device)
 

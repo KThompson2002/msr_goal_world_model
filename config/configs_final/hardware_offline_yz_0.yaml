@@ -1,6 +1,7 @@
-# Offline training on an episode library (src/collect.py): no robot, no replay
-# buffer. RSSMPretrainer makes num_epochs shuffled passes over the library's
-# windows and saves to runs/hardware/hardware_offline_<seed>.
+# Offline training on an episode library (src/collect.py), no robot:
+# HardwareOfflineTrainer puts every training window in the replay buffer and
+# runs the hardware trainer's gradient step (num_epochs x num_batches batches).
+# Saves to runs/hardware/hardware_offline_<seed>.
 #
 # Evaluate on the robot afterwards with the closed-loop config (identical vae:
 # and trans: blocks so the checkpoint loads), setting there:
@@ -57,7 +58,11 @@ train:
   train_ratio: 0.9           # Only used without a data: block (data.test_fraction replaces it)
   eval_only: False
 closed_loop:
-  closed_loop: False         # offline: RSSMPretrainer, no robot
+  closed_loop: True
+  policy: hardware_offline   # hardware trainer's gradient step on recorded data; no robot
+  num_batches: 100           # gradient steps per epoch (batch_size windows each)
+  num_rollout_steps: 100     # unused offline; read by the startup banner
+  buffer_capacity: 2000      # unused offline (buffer is sized to the data); read by the banner
 # Only read for the data check: the library must step at control_period
 # (recorded period * frame_skip), the rate the robot eval will run at.
 hardware:

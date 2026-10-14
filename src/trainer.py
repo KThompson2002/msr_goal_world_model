@@ -1196,3 +1196,41 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
             pbar.close()
         except KeyboardInterrupt:
             print('Manual interrupt occured, ending training')
+
+
+class HardwareOfflineTrainer(ClosedLoopHardwareTrainer):
+    """
+    Hardware training on recorded data only: the hardware trainer's own
+    gradient step (ClosedLoopHardwareTrainer.train), no robot, no rollouts.
+    The whole training split goes into a replay buffer sized to hold it (so
+    nothing is evicted); each epoch runs closed_loop.num_batches batches of
+    train.batch_size sampled from it. Evaluate afterwards on the robot with the
+    closed-loop config (train.load_path + eval_only).
+    """
+    def __init__(self, dataset, model, config, device):
+        BaseTrainer.__init__(self, dataset, model, config, device)   # split, optimizer, loss, plotter
+        self.env = None             # main.py skips the robot visualization without an env
+        self.uses_ros = False       # train() checks _ros_ok()
+        self.stop_requested = False
+        self.num_batches = config['closed_loop']['num_batches']
+        self.past_length = config['trans']['past_length']
+        self.pred_length = config['trans']['pred_length']
+        # train() samples min(batch_size, num_rollout_steps); there are no rollouts here
+        self.num_rollout_steps = self.batch_size
+        self.replay_buffer = ReplayBuffer(self.in_image_shape, model.control_size,
+                                          len(self.dataset), device, config)
+        for i in range(len(self.dataset)):
+            x, x_next, u = self.dataset[i]
+            self.replay_buffer.add(img=x, action=u, reward=0.0, next_img=x_next, done=False)
+        print(f"Replay buffer holds all {self.replay_buffer.size} training windows (offline)")
+
+    def learn(self):
+        try:
+            pbar = tqdm(range(self.num_epochs), desc="Training (offline)")
+            for epoch in pbar:
+                self.curr_epoch = epoch
+                model_loss = self.train(epoch)
+                pbar.set_postfix({'Model Loss': f"{model_loss:.4f}"})
+                self.plotter.save(self.config['run_path'])
+        except KeyboardInterrupt:
+            print('Manual interrupt occured, ending training')
