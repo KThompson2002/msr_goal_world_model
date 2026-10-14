@@ -19,12 +19,15 @@ class ConvEncoder(nn.Module):
             past frames along the channel dim before passing in).
         conv_params: Dict with ``enc_kernel_size``, ``stride``, ``pad``, and
             ``in_image_shape``.
+        cond_size: Dimension of the CVAE condition concatenated to the
+            flattened CNN features (0 for an unconditional encoder).
     """
-    def __init__(self, latent_size, in_channels, conv_params):
+    def __init__(self, latent_size, in_channels, conv_params, cond_size=0):
         super().__init__()
 
         self.latent_size = latent_size
         self.in_channels = in_channels
+        self.cond_size = cond_size
 
         k = conv_params['enc_kernel_size']
         s = conv_params['stride']
@@ -50,12 +53,15 @@ class ConvEncoder(nn.Module):
             self.out_shape = enc_out.shape
 
         self.fc_encode = nn.Sequential(
-            nn.Linear(self.out_dim_flat, 512),
+            nn.Linear(self.out_dim_flat + self.cond_size, 512),
             nn.ReLU(),
             nn.Linear(512, self.latent_size),
         )
 
-    def forward(self, x):
+    def forward(self, x, c=None):
+        """``c``: condition ``[B, cond_size]``, required iff ``cond_size > 0``."""
         encoded = self.encoder_cnn(x)
         flattened = encoded.reshape(encoded.size(0), -1)
+        if self.cond_size:
+            flattened = torch.cat([flattened, c], dim=-1)
         return self.fc_encode(flattened)

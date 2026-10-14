@@ -42,7 +42,7 @@ from src.data_gen.gen_fetch import (
 from src.eval import Evaluator, Plotter
 from src.model.loss import RSSMLoss
 from src.replay_buffer import ReplayBuffer
-from src.utils import set_seed
+from src.utils import cond_fields, set_seed
 
 
 PROJECT_ROOT = Path(__file__).parent.parent
@@ -391,7 +391,7 @@ class ClosedLoopRandomTrainer(BaseTrainer):
         """One epoch worth of gradient updates over samples from the replay buffer."""
         total_model_loss = 0.0
         for i in range(self.num_batches):
-            x, u, r, x_next, done = self.replay_buffer.sample(self.batch_size)
+            x, u, r, x_next, done, _ = self.replay_buffer.sample(self.batch_size)
             x, x_next, u = x.to(self.device), x_next.to(self.device), u.to(self.device)
 
             train_return = self.model(x, x_next, u)
@@ -490,6 +490,8 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
         against (the single biggest silent-bug risk here).
         """
         import imageio.v3 as iio
+        if self.model.cond_size:
+            raise NotImplementedError('goal objective with vae.conditional needs a goal EE position too')
         # Resolve relative paths against the project root for ergonomics.
         goal_file = Path(goal_path)
         if not goal_file.is_absolute():
@@ -551,9 +553,13 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
             - 1
         ).sum(dim=-1)
 
-    def rollout_info_gain_decoded_batch(self, window, action_samples, t0_dist):
+    def rollout_info_gain_decoded_batch(self, window, action_samples, t0_dist, cond_window=None):
         """Evaluate the per-trajectory information-gain objective under each
         candidate action sequence in ``action_samples``.
+
+        ``cond_window`` ``[B, past_length, cond_size]`` is the measured
+        condition of ``window`` (conditional model only); its last entry is
+        held for every imagined step.
 
         Two variants (selected by ``self.obj_fun``):
 
@@ -570,9 +576,10 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
             # TODO: Compare how learning architecture has changed, since mcar performace has decreased.
             B, T, A = action_samples.shape
             if t0_dist is None:
-                mu_q, log_var_q, zs = self.model.encode_posterior(window)
+                mu_q, log_var_q, zs = self.model.encode_posterior(window, cond=cond_window)
             else:
                 mu_q, log_var_q, zs = t0_dist
+            c_t = cond_window[:, -1] if self.model.cond_size else None
             total_kl = torch.zeros(B, device=self.device)
 
             h = torch.zeros(self.model.num_layers, B, self.model.deterministic_size, device=self.device)
@@ -590,7 +597,7 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
                 action = action_samples[:, t]
                 # Prior from dynamics
                 h, z_prior, mu_p, log_var_p = self.model.rssm_step(
-                    h, z.unsqueeze(1), action
+                    h, z.unsqueeze(1), action, c_t
                     # h, zs, action
                 )
                 if self.obj_fun == 'maxdyn':
@@ -613,16 +620,19 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
                 else:
                     # Decode prior to observation space
                     if self.model.output_uncertainty:
-                        x_pred, x_pred_uncertainty = self.model.decoder(z_prior)
+                        x_pred, x_pred_uncertainty = self.model.decode(z_prior, c_t)
                     else:
-                        x_pred = self.model.decoder(z_prior)
+                        x_pred = self.model.decode(z_prior, c_t)
 
                     if self.past_length > 1:
                         window_frames = window[:, 1:]   # drop first frame
                         window = torch.cat([window_frames, x_pred.unsqueeze(1).detach()], dim=1)
                     else:
                         window = x_pred.detach()  # past_length==1, just use pred image
-                    mu_post, log_var_post, zs = self.model.encode_posterior(window)
+                    if self.model.cond_size:
+                        # Imagined frame carries the held c_t
+                        cond_window = torch.cat([cond_window[:, 1:], c_t.unsqueeze(1)], dim=1)
+                    mu_post, log_var_post, zs = self.model.encode_posterior(window, cond=cond_window)
                     z = zs[:, -1]
                     mu_post = mu_post[:, -1]
                     log_var_post = log_var_post[:, -1]
@@ -647,7 +657,9 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
 
             return info
 
-    def _sample_cem(self, frame_buffer, mu=None, sigma=None):
+    def _sample_cem(self, frame_buffer, mu=None, sigma=None, cond_buffer=None):
+        """``cond_buffer``: measured condition per frame of ``frame_buffer``
+        (list of ``[cond_size]`` tensors; conditional model only)."""
         # Initialize CEM distribution
         if mu is None:
             mu = self.init_control.clone() # (plan_horizon, action_size)
@@ -665,6 +677,10 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
         elif self.env_name in meta_world_envs:
             act_low *= 5.0
             act_high *= 5.0
+        cond_window = None
+        if self.model.cond_size:
+            cond_window = torch.stack(cond_buffer[-self.past_length:], dim=0).unsqueeze(0).to(self.device)
+            cond_window = cond_window.repeat(self.num_action_samples, 1, 1)
         for _ in range(self.cem_iters):
             costs = torch.zeros(self.num_action_samples, device=self.device)
             # Sample action sequences from current distribution
@@ -678,8 +694,9 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
             # Evaluate information gain for each sequence
             # window = torch.stack(frame_buffer[-self.past_length:], dim=0).unsqueeze(0).to(self.device)
             window = torch.stack(frame_buffer[-self.past_length:], dim=0).unsqueeze(0).to(self.device).repeat(self.num_action_samples, 1, 1, 1, 1)
-            mu_prior, log_var_prior, z_prior = self.model.encode_posterior(window)
-            costs = self.rollout_info_gain_decoded_batch(window, action_samples, t0_dist=(mu_prior, log_var_prior, z_prior))
+            mu_prior, log_var_prior, z_prior = self.model.encode_posterior(window, cond=cond_window)
+            costs = self.rollout_info_gain_decoded_batch(window, action_samples, t0_dist=(mu_prior, log_var_prior, z_prior),
+                                                         cond_window=cond_window)
 
             # Select elite sequences
             num_elites = max(1, int(self.elite_frac * self.num_action_samples))
@@ -703,8 +720,8 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
 
         return mu, costs, sigma
 
-    def _select_information_action(self, frame_buffer, mu=None, sigma=None):
-        mu, costs, sigma = self._sample_cem(frame_buffer, mu=mu, sigma=sigma)
+    def _select_information_action(self, frame_buffer, mu=None, sigma=None, cond_buffer=None):
+        mu, costs, sigma = self._sample_cem(frame_buffer, mu=mu, sigma=sigma, cond_buffer=cond_buffer)
         return mu, costs, sigma
 
     def collect_rollouts(self, epoch):
@@ -808,6 +825,10 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         # Per-frame image + EE position log, saved to run_path/state_log.pt
         self.state_log = StateLog() if log_states_enabled(hw_cfg) else None
         self.num_logged_rollouts = 0
+        # CVAE condition: these fields of the env's obs (measured EE [x, y, z])
+        self.cond_fields = cond_fields(config)
+        if self.cond_fields and (hw_cfg or {}).get('robot', 'wx200') == 'wx200':
+            raise ValueError('vae.conditional needs the Stretch (or remote) env, whose obs is the EE position')
         if self.uses_ros:
             import rclpy
             # gen_scan.py may have initialized rclpy already when generating the
@@ -898,7 +919,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
             print("Load dataset into buffer")
             self.num_rollout_steps = config['closed_loop']['num_rollout_steps']
             for i in range(len(self.dataset)):
-                x, x_next, u = self.dataset[i]  # Get sample from dataset
+                x, x_next, u, *c = self.dataset[i]  # Get sample from dataset (+ condition if conditional)
 
                 # Add to replay buffer (assuming reward=0, done=False for hardware data)
                 self.replay_buffer.add(
@@ -906,7 +927,8 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                     action = u,                 # (pred_length, action_dim)
                     reward = 0.0,               # Placeholder reward
                     next_img = x_next,          # (pred_length, H, W, C)
-                    done = False                # Placeholder done flag
+                    done = False,               # Placeholder done flag
+                    cond = c[0] if c else None  # (past_length, cond_size)
                 )
 
             print(f"Replay buffer initialized with {self.replay_buffer.size} samples")
@@ -975,6 +997,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         self.model.eval()
         frame_buffer = []
         act_buffer = []
+        cond_buffer = []   # measured CVAE condition of each frame in frame_buffer
         idx = 0
         ctrl_freq = []
         # self.current_epoch = epoch  # read by beta_goal() inside rollout_info_gain_decoded_batch
@@ -1009,8 +1032,13 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
             elif mode == 'cem':
                 plan_frames = frame_buffer[-self.past_length:]
                 plan_frames = [plan_frames[0]] * (self.past_length - len(plan_frames)) + plan_frames
+                plan_conds = None
+                if self.cond_fields:
+                    plan_conds = cond_buffer[-self.past_length:]
+                    plan_conds = [plan_conds[0]] * (self.past_length - len(plan_conds)) + plan_conds
                 # Warm-start CEM from the previous step's shifted plan
-                mu, cost, sigma = self._select_information_action(plan_frames, mu=mu, sigma=sigma)
+                mu, cost, sigma = self._select_information_action(plan_frames, mu=mu, sigma=sigma,
+                                                                  cond_buffer=plan_conds)
                 act = mu[0].clone()
                 cem_times.append(time.time() - tic)
 
@@ -1031,7 +1059,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                 self.env.get_logger().warn("Failed to get image from robot; stopping and restarting the window")
                 if not teleop:
                     self.env.step(np.zeros(self.action_dim))
-                frame_buffer, act_buffer = [], []
+                frame_buffer, act_buffer, cond_buffer = [], [], []
                 continue
 
             # Send action to robot (teleop: just read the state)
@@ -1056,10 +1084,21 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
             if len(frame_buffer) == self.past_length + self.pred_length:
                 frame_buffer.pop(0)
                 act_buffer.pop(0)
+                if self.cond_fields:
+                    cond_buffer.pop(0)
             frame_buffer.append(process_image(img, self.evaluator.dataset_name).permute(2, 0, 1))
             act_buffer.append(act)
+            if self.cond_fields:
+                # obs: EE position read as this action starts, i.e. where img was taken
+                cond_buffer.append(torch.as_tensor(np.asarray(obs)[self.cond_fields], dtype=torch.float32))
 
             # Add sample to replay buffer
+            cond_add = None
+            if self.cond_fields and len(cond_buffer) == self.past_length + self.pred_length:
+                cond_add = torch.stack(cond_buffer[0:self.past_length], dim=0)
+                if not (cond_add != 0).any(dim=-1).all():
+                    # A failed TF read (all-zero obs) in the past frames: no condition, skip the window
+                    continue
             if len(frame_buffer) == self.past_length + self.pred_length:
                 act_add = torch.stack(
                     [a for a in act_buffer[self.past_length-1:self.past_length-1+self.pred_length]]
@@ -1071,7 +1110,8 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                     action = act_add,
                     reward = 0.0,
                     next_img = img_next,
-                    done = False
+                    done = False,
+                    cond = cond_add
                 )
                 self.data_prev[epoch*self.num_rollout_steps + idx] = img_curr
                 self.data_act[epoch*self.num_rollout_steps + idx] = act_add
@@ -1119,13 +1159,14 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                 print("Stop requested, ending training loop.")
                 break
             # Unload batch
-            x, u, r, x_next, done  = self.replay_buffer.sample(min(self.batch_size, self.num_rollout_steps))
+            x, u, r, x_next, done, c = self.replay_buffer.sample(min(self.batch_size, self.num_rollout_steps))
             x, x_next, u = x.to(self.device), x_next.to(self.device), u.to(self.device)
+            c = c.to(self.device) if self.model.cond_size else None
 
             # Forward pass
             with torch.cuda.amp.autocast():
-                train_return = self.model(x, x_next, u)
-                train_return = self.model(x, x_next, u)
+                train_return = self.model(x, x_next, u, c)
+                train_return = self.model(x, x_next, u, c)
                 train_return['x'] = x
                 train_return['x_next'] = x_next
 
@@ -1220,8 +1261,9 @@ class HardwareOfflineTrainer(ClosedLoopHardwareTrainer):
         self.replay_buffer = ReplayBuffer(self.in_image_shape, model.control_size,
                                           len(self.dataset), device, config)
         for i in range(len(self.dataset)):
-            x, x_next, u = self.dataset[i]
-            self.replay_buffer.add(img=x, action=u, reward=0.0, next_img=x_next, done=False)
+            x, x_next, u, *c = self.dataset[i]   # + measured condition if conditional
+            self.replay_buffer.add(img=x, action=u, reward=0.0, next_img=x_next, done=False,
+                                   cond=c[0] if c else None)
         print(f"Replay buffer holds all {self.replay_buffer.size} training windows (offline)")
 
     def learn(self):

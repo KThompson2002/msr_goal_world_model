@@ -1,0 +1,80 @@
+# Offline training of the conditional VAE (CVAE) world model on an episode
+# library, no robot: same as hardware_offline_yz_0 plus vae.conditional.
+# Saves to runs/hardware/hardware_cvae_<seed>.
+#
+# The condition is the measured EE position (base_link) of each observed frame,
+# from the library's ee_pos. It goes into the encoder per frame; the last
+# observed one, c_t, is held over the whole imagined horizon as an extra GRU
+# input (next to the action) and decoder input, so no future position is ever
+# needed (same inputs in training and on the robot).
+#
+# Evaluate on the robot afterwards with a closed-loop config whose vae: and
+# trans: blocks are identical (so the checkpoint loads), a data: block, and:
+#   train.load_path: runs/hardware/hardware_cvae_0
+#   train.eval_only: True
+# Config
+seed: 0
+# Encoder/Decoder
+vae:
+  enc_latent_size: 256
+  enc_kernel_size: 3
+  dec_kernel_size: 4
+  stride: 2
+  pad: 1
+  conditional: True                 # CVAE on the measured EE position
+  cond_fields: [1, 2]               # indices into ee_pos [x, y, z]: y, z (x is held by the plane controller)
+  cond_normalize: False             # False: raw base_link metres | True: map [cond_low, cond_high] to [-1, 1]
+  cond_low: [-0.9, 0.825]           # CBF box (y, z), only read with cond_normalize
+  cond_high: [-0.4, 1.3]
+# Loss hyperparams
+loss:
+  loss_type: rssm         # Loss type to use: mse | uncertainty  # TODO: Change this setup for rssm
+  image_loss: mse                   # Image reconstruction loss type: mse | nll
+  recon_mult: !!float 1e3           # MSE Reconstruction loss multiplier
+  beta: !!float 7e-5               # Standard Gaussian KL multiplier
+  lambda: !!float 1e-3              # Transition KL multiplier
+  kld_anneal_mode: linear           # Beta annealing mode: const | linear
+# Transition model hyperparams
+trans:
+  stochastic_size: 32                # Stochastic state model latent dim
+  deterministic_size: 256             # Deterministic state model latent dim
+  past_length: 3                    # Length of image history passed into encoder
+  pred_length: 3                    # Length of image prediction horizon
+  alpha: !!float 8e-5               # Learning rate
+  weight_decay: !!float 1e-4        # Adam optimizer weight decay
+  control_size: 3                   # [dy, dz, gripper]; 2 drops the gripper field from the library actions
+# Training data: episode libraries (src/dataset.py SequenceDataset); windows are
+# built at load time from trans:/data:, so the same recordings serve any variant.
+data:
+  libraries:
+    - name: stretch_yz_3hz_v1        # data/hardware/stretch_yz_3hz_v1/
+      # sources: [teleop]            # optional: only these sources (teleop | scan | random)
+      # episodes: [0, 1, 2]          # optional: only these manifest positions
+  image_size: 64                    # keep = hardware.image_size: the robot eval's control loop sees 64x64 render() frames
+  crop: null                        # keep null for the same reason (until the control loop uses src/preprocess.py)
+  interpolation: linear             # linear matches env.render()
+  frame_skip: 1                     # model step = recorded step * frame_skip; must match hardware.control_period
+  test_fraction: 0.0                # held-out episodes (nothing scores them yet; eval is on the robot)
+# Training settings
+train:
+  dataset: hardware_stretch_yz_3hz_v1   # Run name only with a data: block (leading 'hardware' token is the env name)
+  batch_size: 128
+  num_epochs: 100             # Full passes over the library windows (~8 batches each for ~1000 windows)
+  device: cuda:0             # cpu | cuda:0 | cuda:1 | cuda:2
+  render: False              # Whether to render live interactive training plot, or simply save after training is finished
+  save: True                 # Whether to save final trained model and training plot
+  eval: True                 # Builds the evaluator; the robot eval itself is a separate eval_only run
+  plot_freq: 10000           # Frequency to update the plot, in timesteps
+  train_ratio: 0.9           # Only used without a data: block (data.test_fraction replaces it)
+  eval_only: False
+closed_loop:
+  closed_loop: True
+  policy: hardware_offline   # hardware trainer's gradient step on recorded data; no robot
+  num_batches: 100           # gradient steps per epoch (batch_size windows each)
+  num_rollout_steps: 100     # unused offline; read by the startup banner
+  buffer_capacity: 2000      # unused offline (buffer is sized to the data); read by the banner
+# Only read for the data check: the library must step at control_period
+# (recorded period * frame_skip), the rate the robot eval will run at.
+hardware:
+  control_period: 0.333
+  image_size: 64

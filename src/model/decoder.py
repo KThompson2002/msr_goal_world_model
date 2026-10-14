@@ -24,11 +24,14 @@ class ConvDecoder(nn.Module):
         enc_out_dim: Flat dim of the encoder's pre-FC feature map; we project
             into it before reshaping + upsampling.
         enc_out_shape: Full encoder pre-FC shape ``[1, C, H, W]``.
+        cond_size: Dimension of the CVAE condition concatenated to ``z``
+            (0 for an unconditional decoder).
     """
-    def __init__(self, latent_size, conv_params, enc_out_dim, enc_out_shape):
+    def __init__(self, latent_size, conv_params, enc_out_dim, enc_out_shape, cond_size=0):
         super().__init__()
 
         self.latent_size = latent_size
+        self.cond_size = cond_size
 
         k = conv_params['dec_kernel_size']
         s = conv_params['stride']
@@ -37,7 +40,7 @@ class ConvDecoder(nn.Module):
         self.enc_out_shape = enc_out_shape
 
         self.fc_decode = nn.Sequential(
-            nn.Linear(self.latent_size, 512),
+            nn.Linear(self.latent_size + self.cond_size, 512),
             nn.ReLU(),
             nn.Linear(512, enc_out_dim),
             nn.ReLU(),
@@ -57,8 +60,12 @@ class ConvDecoder(nn.Module):
             nn.Sigmoid(),
         )
 
-    def forward(self, z):
-        to_decode = self.fc_decode(z)
+    def _with_cond(self, z, c):
+        """FC input: ``z`` with the condition ``c`` ``[B, cond_size]`` appended."""
+        return torch.cat([z, c], dim=-1) if self.cond_size else z
+
+    def forward(self, z, c=None):
+        to_decode = self.fc_decode(self._with_cond(z, c))
         to_decode = to_decode.view(z.shape[0], *self.enc_out_shape[1:])
         return self.decoder_cnn(to_decode)
 
@@ -69,8 +76,8 @@ class ScalarUncertaintyConvDecoder(ConvDecoder):
     The uncertainty is a single number per sample (not per pixel), emitted by
     a small MLP applied to the same latent ``z`` used by the image CNN.
     """
-    def __init__(self, latent_size, conv_params, enc_out_dim, enc_out_shape):
-        super().__init__(latent_size, conv_params, enc_out_dim, enc_out_shape)
+    def __init__(self, latent_size, conv_params, enc_out_dim, enc_out_shape, cond_size=0):
+        super().__init__(latent_size, conv_params, enc_out_dim, enc_out_shape, cond_size)
 
         k = conv_params['dec_kernel_size']
         s = conv_params['stride']
@@ -95,8 +102,8 @@ class ScalarUncertaintyConvDecoder(ConvDecoder):
             nn.Linear(64, 1),   # Scalar log variance output
         )
 
-    def forward(self, z):
-        to_decode = self.fc_decode(z)
+    def forward(self, z, c=None):
+        to_decode = self.fc_decode(self._with_cond(z, c))
         to_decode = to_decode.view(z.shape[0], *self.enc_out_shape[1:])
         decoded_image = self.decoder_cnn(to_decode)
 

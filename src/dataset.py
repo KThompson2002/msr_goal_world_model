@@ -25,6 +25,7 @@ import torch
 
 from src.episode_store import MUST_MATCH, EpisodeLibrary
 from src.preprocess import data_cfg_with_defaults, output_hw, preprocess_np, to_tensor
+from src.utils import cond_fields
 
 
 PROJECT_ROOT = Path(__file__).parent.parent
@@ -116,11 +117,19 @@ class SequenceDataset(torch.utils.data.Dataset):
     ``trans.control_size``. Windows never span episodes. Frames are kept
     preprocessed as uint8, so memory scales with the model input size, not
     the recorded resolution.
+
+    With ``vae.conditional`` the item is ``(X, X_next, U, C)``: ``C`` the
+    measured EE position ``ee_pos[s, s+past)`` of the ``X`` frames, sliced to
+    ``vae.cond_fields`` (raw base_link metres; the model normalizes if asked).
+    Windows whose past frames include a failed TF read (all-zero ``ee_pos``)
+    are dropped.
     """
     def __init__(self, config):
         self.data_cfg = data_cfg_with_defaults(config['data'])
         self.past_length = int(config['trans']['past_length'])
         self.pred_length = int(config['trans']['pred_length'])
+        self.cond_fields = cond_fields(config)
+        self.conditional = bool(self.cond_fields)
         self.frame_skip = int(self.data_cfg.get('frame_skip', 1))
         if self.frame_skip < 1:
             raise ValueError('data.frame_skip must be >= 1')
@@ -128,7 +137,7 @@ class SequenceDataset(torch.utils.data.Dataset):
         if not libraries:
             raise ValueError('data.libraries is empty')
 
-        self.frames, self.actions, self.episodes = [], [], []   # per kept episode
+        self.frames, self.actions, self.ee_pos, self.episodes = [], [], [], []   # per kept episode
         self.recording = None
         for lib_cfg in libraries:
             lib_cfg = {'name': lib_cfg} if isinstance(lib_cfg, str) else lib_cfg
@@ -152,6 +161,13 @@ class SequenceDataset(torch.utils.data.Dataset):
         too_short = sum(len(f) < span for f in self.frames)
         if too_short:
             print(f'[SequenceDataset] {too_short} episodes shorter than {span} frames give no windows')
+        if self.conditional:
+            # A failed TF lookup recorded ee_pos as all zeros: no condition for that frame
+            valid = [(p != 0).any(dim=-1) for p in self.ee_pos]
+            n = len(self.index)
+            self.index = [(e, s) for e, s in self.index if valid[e][s:s + self.past_length].all()]
+            if len(self.index) < n:
+                print(f'[SequenceDataset] dropped {n - len(self.index)} windows with a failed EE position read')
         if not self.index:
             raise ValueError('No windows: every episode is shorter than past_length + pred_length')
 
@@ -160,7 +176,8 @@ class SequenceDataset(torch.utils.data.Dataset):
         self.test_episodes = self._pick_test_episodes(config)
         print(f'[SequenceDataset] {len(self.episodes)} episodes, {len(self.index)} windows '
               f'({len(self.test_episodes)} test episodes); frames {h}x{w}, '
-              f'{1.0 / self.control_period:.2f} Hz, actions {self.action_fields}')
+              f'{1.0 / self.control_period:.2f} Hz, actions {self.action_fields}'
+              + (f', condition ee_pos{self.cond_fields}' if self.conditional else ''))
 
     @property
     def control_size(self):
@@ -195,6 +212,9 @@ class SequenceDataset(torch.utils.data.Dataset):
             frames = np.stack([preprocess_np(f, self.data_cfg) for f in ep['images'][::k]])
             self.frames.append(torch.from_numpy(frames))   # (T', h, w, 3) uint8
             self.actions.append(torch.from_numpy(skip_actions(ep['action'], k, hold_idx)))
+            if self.conditional:
+                # Position at each kept frame (read as its action started), not averaged
+                self.ee_pos.append(torch.from_numpy(ep['ee_pos'][::k][:, self.cond_fields].astype(np.float32)))
             self.episodes.append({'library': lib_cfg['name'], 'position': i, **entry})
 
     def _check_config(self, config):
@@ -248,6 +268,9 @@ class SequenceDataset(torch.utils.data.Dataset):
         e, s = self.index[idx]
         P, F = self.past_length, self.pred_length
         frames = self.frames[e]
-        return (to_tensor(frames[s:s + P]),
+        item = (to_tensor(frames[s:s + P]),
                 to_tensor(frames[s + P:s + P + F]),
                 self.actions[e][s + P - 1:s + P - 1 + F])
+        if self.conditional:
+            item += (self.ee_pos[e][s:s + P],)
+        return item

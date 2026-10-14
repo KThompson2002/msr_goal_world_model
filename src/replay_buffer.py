@@ -6,6 +6,8 @@ from typing import Tuple
 
 import torch
 
+from src.utils import cond_fields
+
 
 class ReplayBuffer:
     """Simple ring buffer with random (without-replacement) minibatch sampling.
@@ -15,7 +17,11 @@ class ReplayBuffer:
         control_size: Dimension of the control vector.
         capacity: Maximum number of transitions stored at once.
         device: Torch device to keep tensors on.
-        config: Loaded yaml config; used to pull ``past_length`` / ``pred_length``.
+        config: Loaded yaml config; used to pull ``past_length`` / ``pred_length``
+            and the CVAE condition size (``vae.cond_fields``).
+
+    ``C`` holds each transition's measured condition for its ``past_length``
+    frames; it is empty (last dim 0) for an unconditional model.
     """
     def __init__(self, img_shape, control_size, capacity, device, config):
         self.ptr = 0
@@ -28,6 +34,7 @@ class ReplayBuffer:
         self.X = torch.zeros((capacity, config['trans']['past_length'], C, H, W), device=device)
         self.rewards = torch.zeros((capacity, 1), device=device)
         self.dones = torch.zeros((capacity, 1), device=device)
+        self.C = torch.zeros((capacity, config['trans']['past_length'], len(cond_fields(config))), device=device)
 
         pred_length = config['trans']['pred_length']
         if pred_length > 1:
@@ -48,8 +55,17 @@ class ReplayBuffer:
         reward: float,
         next_img: torch.Tensor,
         done: bool,
+        cond: torch.Tensor = None,
     ) -> None:
-        """Insert one transition, evicting the oldest if capacity is reached."""
+        """Insert one transition, evicting the oldest if capacity is reached.
+
+        ``cond`` ``(past_length, cond_size)``: measured condition of ``img``'s
+        frames, required when the buffer is conditional.
+        """
+        if self.C.shape[-1]:
+            if cond is None:
+                raise ValueError('Conditional replay buffer needs the measured condition (cond=)')
+            self.C[self.ptr] = cond.to(self.device)
         self.X[self.ptr] = img.to(self.device).contiguous()
         self.U[self.ptr] = action.to(self.device)
         self.rewards[self.ptr] = torch.tensor([reward], device=self.device, dtype=torch.float32)
@@ -61,8 +77,8 @@ class ReplayBuffer:
 
     def sample(
         self, batch_size: int
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Sample a minibatch *without* replacement.
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Sample a minibatch *without* replacement: ``(X, U, rewards, X_next, dones, C)``.
 
         If ``batch_size > len(self)``, returns all available transitions.
         """
@@ -73,4 +89,5 @@ class ReplayBuffer:
             self.rewards[idx],
             self.X_next[idx],
             self.dones[idx],
+            self.C[idx],
         )

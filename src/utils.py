@@ -65,6 +65,17 @@ def set_seed(seed: int = 42):
         torch.cuda.manual_seed(seed)
         torch.cuda.manual_seed_all(seed)
 
+def cond_fields(config):
+    """
+    Indices into the measured EE position ``[x, y, z]`` (base_link, m) that
+    condition the CVAE, from the ``vae:`` block; empty when ``vae.conditional``
+    is off. Defaults to ``[1, 2]`` (y, z: the yz plane).
+    """
+    vae = config.get('vae') or {}
+    if not vae.get('conditional', False):
+        return []
+    return [int(i) for i in vae.get('cond_fields', [1, 2])]
+
 def format_time(seconds: float) -> str:
     """Format a float duration in seconds as ``HH:MM:SS``."""
     h = int(seconds // 3600)

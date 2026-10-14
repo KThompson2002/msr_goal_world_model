@@ -31,7 +31,7 @@ from src.trainer import (
     HardwareOfflineTrainer,
     RSSMPretrainer,
 )
-from src.utils import build_run_path, format_time, set_seed
+from src.utils import build_run_path, cond_fields, format_time, set_seed
 
 
 def posixpath_constructor(loader, node):
@@ -61,8 +61,23 @@ def _load_config(config_name):
     return config
 
 
+def _check_conditional(config):
+    """The CVAE needs measured EE positions: episode libraries and the hardware trainers."""
+    if not cond_fields(config):
+        return
+    policy = config.get('closed_loop', {}).get('policy')
+    if 'data' not in config or policy not in ('hardware', 'hardware_offline'):
+        raise ValueError("vae.conditional needs a data: block (episode libraries record ee_pos) "
+                         f"and closed_loop.policy hardware | hardware_offline, got {policy!r}")
+    if config['vae'].get('cond_normalize', False):
+        n = len(cond_fields(config))
+        if len(config['vae'].get('cond_low') or []) != n or len(config['vae'].get('cond_high') or []) != n:
+            raise ValueError(f'vae.cond_normalize needs cond_low and cond_high with {n} values (one per cond_fields)')
+
+
 def _build_model(config, device):
     """Instantiate the RSSM world model from config."""
+    vae = config['vae']
     return RSSME2C(
         enc_latent_size=config['vae']['enc_latent_size'],
         stochastic_size=config['trans']['stochastic_size'],
@@ -76,6 +91,10 @@ def _build_model(config, device):
             config['loss']['loss_type'] == 'uncertainty'
             or 'rssm' in config['loss']['loss_type']
         ),
+        cond_size=len(cond_fields(config)),
+        cond_normalize=vae.get('cond_normalize', False),
+        cond_low=vae.get('cond_low'),
+        cond_high=vae.get('cond_high'),
     )
 
 
@@ -127,6 +146,7 @@ def main():
 
     config_name = args.config
     config = _load_config(config_name)
+    _check_conditional(config)
     set_seed(config.get('seed', 0))
     config_save = copy.deepcopy(config)
 

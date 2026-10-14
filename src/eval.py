@@ -17,6 +17,7 @@ from src.data_gen.gen_fetch import (
     is_robot_contact_geometry,
     process_image,
 )
+from src.utils import cond_fields
 
 
 class Plotter():
@@ -168,6 +169,9 @@ class Evaluator():
         first_render_raw = env.render()
         for _ in range(past_len):
             frame_buffer.append(process_image(first_render_raw, self.dataset_name, downscale=True).permute(2, 0, 1))
+        # CVAE condition per frame_buffer frame: the measured EE position (hardware obs)
+        fields = cond_fields(trainer.config)
+        cond_buffer = [torch.as_tensor(np.asarray(obs)[fields], dtype=torch.float32)] * past_len if fields else None
 
         if closed_loop_policy in ['informative', 'maxdyn', 'pixel', 'goal']:
             trainer._init_cem_mu_sig()
@@ -180,7 +184,8 @@ class Evaluator():
 
             # Plan next action sequence
             if closed_loop_policy in ['informative', 'maxdyn', 'pixel', 'goal']:
-                mu, costs, sigma = trainer._sample_cem(frame_buffer[-past_len:], mu=mu, sigma=sigma)
+                mu, costs, sigma = trainer._sample_cem(frame_buffer[-past_len:], mu=mu, sigma=sigma,
+                                                       cond_buffer=cond_buffer[-past_len:] if fields else None)
                 action_seq = mu.clone()
                 plan_obj_vals.append(costs[0].clone().cpu().item())
                 cem_costs.append(costs.detach().cpu())
@@ -210,26 +215,31 @@ class Evaluator():
                 env_rew.append(rew)
                 
             next_render_raw = env.render()
+            if fields:
+                # Position where next_render_raw was taken; step(None) only reports
+                next_cond = torch.as_tensor(np.asarray(env.step(None)[0])[fields], dtype=torch.float32)
 
 
             # Model rollout over the planned action sequence
             with torch.no_grad():
                 window = torch.stack(frame_buffer[-past_len:], dim=0).unsqueeze(0).to(device)
-                _, _, zs = model.encode_posterior(window)
+                cond_window = torch.stack(cond_buffer[-past_len:], dim=0).unsqueeze(0).to(device) if fields else None
+                c_t = cond_window[:, -1] if fields else None   # held over the imagined horizon
+                _, _, zs = model.encode_posterior(window, cond=cond_window)
                 h = torch.zeros(model.num_layers, 1, model.deterministic_size, device=device)
                 z = zs[:, -1]
                 if model.output_uncertainty:
-                    x_recon, _ = model.decoder(z)
+                    x_recon, _ = model.decode(z, c_t)
                 else:
-                    x_recon = model.decoder(z)
+                    x_recon = model.decode(z, c_t)
                 x_recon_next = []
                 for act in action_seq:
                     act_batch = act.view(1, -1).to(device)
-                    h, z_prior, _, _ = model.rssm_step(h, z.unsqueeze(1), act_batch)
+                    h, z_prior, _, _ = model.rssm_step(h, z.unsqueeze(1), act_batch, c_t)
                     if model.output_uncertainty:
-                        x_pred, _ = model.decoder(z_prior)
+                        x_pred, _ = model.decode(z_prior, c_t)
                     else:
-                        x_pred = model.decoder(z_prior)
+                        x_pred = model.decode(z_prior, c_t)
                     x_recon_next.append(x_pred.detach().cpu())
 
                     if trainer.past_length > 1:
@@ -237,7 +247,9 @@ class Evaluator():
                         window = torch.cat([window_frames, x_pred.unsqueeze(1).detach()], dim=1)
                     else:
                         window = x_pred.detach()
-                    _, _, zs = model.encode_posterior(window)
+                    if fields:
+                        cond_window = torch.cat([cond_window[:, 1:], c_t.unsqueeze(1)], dim=1)
+                    _, _, zs = model.encode_posterior(window, cond=cond_window)
                     z = zs[:, -1]
 
             # Decide what to feed back into the model window
@@ -246,6 +258,9 @@ class Evaluator():
             else:
                 next_for_buffer = x_recon_next[-1].detach().cpu()
             frame_buffer.append(next_for_buffer)
+            if fields:
+                # An open-loop (imagined) frame has no measurement: it carries the held c_t
+                cond_buffer.append(next_cond if closed_loop else c_t[0].cpu())
 
             true_frames.append(curr_img)
             recon_frames.append(x_recon.detach().cpu())
