@@ -92,6 +92,11 @@ def _build_trainer(dataset, model, config, device):
     return RSSMPretrainer(dataset, model, config, device)
 
 
+def _has_env(trainer):
+    """Planner rollouts need an env; the offline RSSMPretrainer has none."""
+    return getattr(trainer, 'env', None) is not None
+
+
 def _save_on_exit(trainer, config_save, config, start_time, reason):
     """Shared save-and-maybe-eval path used by all exit branches of ``main``."""
     if not config['train']['save']:
@@ -99,7 +104,7 @@ def _save_on_exit(trainer, config_save, config, start_time, reason):
         return
     config_save['runtime'] = format_time(time.perf_counter() - start_time)
     trainer.save(config_save, config['run_path'])
-    if config['train']['eval']:
+    if config['train']['eval'] and _has_env(trainer):
         trainer.evaluate(config['run_path'])
     print(f'\n{reason}, saving current checkpoint')
 
@@ -209,12 +214,17 @@ def main():
         config_save['runtime'] = format_time(time.perf_counter() - start_time)
         if config['train']['save']:
             trainer.save(config_save, config['run_path'])
-        if config['train']['eval']:
-            trainer.evaluate(config['run_path'])
-        saved_state = trainer.evaluator.visualize_planner(
-            trainer, config['run_path'], max_steps=150, closed_loop=True
-        )
-        torch.save(saved_state, config['run_path'] / 'eval_saved_state.pt')
+        if not _has_env(trainer):
+            # Offline training: evaluate on the robot afterwards with a closed-loop
+            # config that sets train.load_path to this run and eval_only: True
+            print(f"\nOffline training done; no env to evaluate in. Model: {config['run_path']}")
+        else:
+            if config['train']['eval']:
+                trainer.evaluate(config['run_path'])
+            saved_state = trainer.evaluator.visualize_planner(
+                trainer, config['run_path'], max_steps=150, closed_loop=True
+            )
+            torch.save(saved_state, config['run_path'] / 'eval_saved_state.pt')
     except KeyboardInterrupt:
         _save_on_exit(trainer, config_save, config, start_time, 'Manual interrupt occured')
     except Exception:
