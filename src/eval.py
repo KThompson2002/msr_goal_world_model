@@ -133,7 +133,12 @@ class Evaluator():
         Returns a dict with keys: ``true_frames``, ``recon_frames``,
         ``pred_sequences``, ``plan_obj_vals``, ``env_rew``, ``saved_state``,
         ``closed_loop_policy``.
+
+        The ``hardware`` policy runs :meth:`_collect_hardware_rollout` instead
+        (always closed loop).
         """
+        if trainer.config.get('closed_loop', {}).get('policy') == 'hardware':
+            return self._collect_hardware_rollout(trainer, max_steps)
         model = trainer.model
         device = trainer.device
         env = trainer.env
@@ -275,6 +280,142 @@ class Evaluator():
             'env_rew': env_rew,
             'saved_state': saved_state,
             'closed_loop_policy': closed_loop_policy,
+            'pred_len': pred_len,
+        }
+
+    def _collect_hardware_rollout(self, trainer, max_steps):
+        """Run the CEM planner on the robot, timed like the hardware trainer's
+        ``collect_rollouts``, and return the same dict as ``_collect_planner_rollout``.
+
+        Each step plans from the frames up to k-1, waits out ``control_period``,
+        captures frame k and sends the plan's first action (the shifted ``mu[0]``,
+        the action that follows frame k). The obs ``step`` returns is the EE
+        position where frame k was taken: the CVAE condition of frame k. The
+        video prediction then runs from the window ending at frame k over the
+        actions that follow it (the sent one, then the rest of the plan), with
+        that frame's position held as ``c_t``; it runs after the send, so it
+        overlaps the action instead of delaying it.
+
+        ``saved_state`` rows: ``[EE x, y, z, commanded action..., best CEM cost]``.
+        """
+        model = trainer.model
+        device = trainer.device
+        env = trainer.env
+        past_len = model.past_length
+        pred_len = model.pred_length
+        fields = cond_fields(trainer.config)
+
+        def measured(o):
+            return torch.as_tensor(np.asarray(o)[fields], dtype=torch.float32)
+
+        model.eval()
+        obs, _ = env.reset()
+        first_raw = env.render()
+        if first_raw is None:
+            raise RuntimeError('No image from the robot camera after reset')
+        # Prime the window (and its conditions) with the reset frame/position
+        frame_buffer = [process_image(first_raw, self.dataset_name, downscale=True).permute(2, 0, 1)] * past_len
+        cond_buffer = [measured(obs)] * past_len if fields else None
+
+        trainer._init_cem_mu_sig()
+        mu = trainer.init_control.clone()
+        sigma = trainer.sigma.clone()
+
+        saved_state = torch.zeros((max_steps, 3 + trainer.action_dim + 1), device='cpu')
+        true_frames, recon_frames, pred_sequences = [], [], []
+        plan_obj_vals, cem_costs, env_rew = [], [], []
+        last_send = None
+        periods, cem_times = [], []
+
+        try:
+            for step_idx in tqdm(range(max_steps), desc="Hardware planner eval"):
+                # Plan from the frames up to k-1, as in training
+                tic = time.time()
+                mu, costs, sigma = trainer._select_information_action(
+                    frame_buffer[-past_len:], mu=mu, sigma=sigma,
+                    cond_buffer=cond_buffer[-past_len:] if fields else None)
+                cem_times.append(time.time() - tic)
+                act = mu[0].clone()
+
+                # Wait out the control period, then capture frame k right before its action starts
+                if last_send is not None:
+                    time.sleep(max(0.0, last_send + trainer.control_period - time.time()))
+                raw = env.render()
+                if raw is None:
+                    print(f"No image from the robot at step {step_idx}; stopping the arm and replanning")
+                    env.step(np.zeros(trainer.action_dim))
+                    last_send = None
+                    continue
+                obs, rew, _, _, _ = env.step(act.cpu().numpy())
+                now = time.time()
+                if last_send is not None:
+                    periods.append(now - last_send)
+                last_send = now
+
+                # Frame k and the EE position where it was taken
+                frame_buffer.append(process_image(raw, self.dataset_name, downscale=True).permute(2, 0, 1))
+                if fields:
+                    c_k = measured(obs)
+                    if not (c_k != 0).any():
+                        print(f"All-zero EE position at step {step_idx} (failed TF read?); conditioning on it anyway")
+                    cond_buffer.append(c_k)
+
+                best = costs.max().item()   # CEM keeps the highest-cost samples as elites
+                plan_obj_vals.append(best)
+                cem_costs.append(costs.detach().cpu())
+                env_rew.append(rew)
+                saved_state[step_idx] = torch.as_tensor(
+                    [*np.asarray(obs)[:3], *act.cpu().numpy(), best], dtype=torch.float32)
+
+                # Model prediction from frame k over the actions that follow it
+                action_seq = mu[:-1]   # the sent action, then the rest of the shifted plan
+                with torch.no_grad():
+                    window = torch.stack(frame_buffer[-past_len:], dim=0).unsqueeze(0).to(device)
+                    cond_window = torch.stack(cond_buffer[-past_len:], dim=0).unsqueeze(0).to(device) if fields else None
+                    c_t = cond_window[:, -1] if fields else None   # held over the imagined horizon
+                    _, _, zs = model.encode_posterior(window, cond=cond_window)
+                    h = torch.zeros(model.num_layers, 1, model.deterministic_size, device=device)
+                    z = zs[:, -1]
+                    x_recon = model.decode(z, c_t)
+                    if model.output_uncertainty:
+                        x_recon = x_recon[0]
+                    x_recon_next = []
+                    for a in action_seq:
+                        h, z_prior, _, _ = model.rssm_step(h, z.unsqueeze(1), a.view(1, -1).to(device), c_t)
+                        x_pred = model.decode(z_prior, c_t)
+                        if model.output_uncertainty:
+                            x_pred = x_pred[0]
+                        x_recon_next.append(x_pred.detach().cpu())
+                        if past_len > 1:
+                            window = torch.cat([window[:, 1:], x_pred.unsqueeze(1).detach()], dim=1)
+                        else:
+                            window = x_pred.detach()
+                        if fields:
+                            cond_window = torch.cat([cond_window[:, 1:], c_t.unsqueeze(1)], dim=1)
+                        _, _, zs = model.encode_posterior(window, cond=cond_window)
+                        z = zs[:, -1]
+
+                true_frames.append(process_image(raw, self.dataset_name, downscale=False).permute(2, 0, 1))
+                recon_frames.append(x_recon.detach().cpu())
+                pred_sequences.append(x_recon_next)
+        finally:
+            env.step(np.zeros(trainer.action_dim))   # stop the arm
+
+        if cem_times:
+            print(f"CEM planning took {np.mean(cem_times):.3f}s per action on average")
+        if periods:
+            print(f"Average control frequency (eval): {1. / np.mean(periods):.3f} Hz "
+                  f"(target {1. / trainer.control_period:.3f} Hz)")
+
+        return {
+            'true_frames': true_frames,
+            'recon_frames': recon_frames,
+            'pred_sequences': pred_sequences,
+            'plan_obj_vals': plan_obj_vals,
+            'cem_costs': cem_costs,
+            'env_rew': env_rew,
+            'saved_state': saved_state,
+            'closed_loop_policy': 'hardware',
             'pred_len': pred_len,
         }
 
