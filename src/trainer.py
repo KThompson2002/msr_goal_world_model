@@ -947,9 +947,8 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         Load a goal made by ``src/make_goal.py`` (``data/goals/<name>.npz``: native
         image + measured EE position), or a plain image file for an unconditional
         model. The image goes through the same ``preprocess`` as the library
-        frames. An unconditional model encodes it once here; a conditional one
-        re-encodes it with the held ``c_t`` of each plan (:meth:`_encode_goal`),
-        so the goal KL compares images, not the current vs. goal position.
+        frames. It is encoded once here; a conditional model encodes it with the
+        goal's own EE position.
         """
         if not goal_path:
             raise ValueError("closed_loop.objective 'goal' needs closed_loop.goal_path")
@@ -975,8 +974,12 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
             raise ValueError(f'goal preprocesses to {tuple(g.shape[1:])}, model expects {tuple(self.in_image_shape[1:])}')
         self.goal_image = g                                                     # for the eval video
         self._goal_x = g[None, None].to(self.device)                            # [1, 1, 3, h, w]
-        if not self.model.cond_size:
-            self._encode_goal(None)
+        c_goal = None
+        if self.model.cond_size:
+            # The goal's own measured position: (image, position) as captured together
+            c_goal = torch.as_tensor(self.goal_ee_pos[self.cond_fields], dtype=torch.float32,
+                                     device=self.device)[None]                  # [1, cond]
+        self._encode_goal(c_goal)
         pos = '' if self.goal_ee_pos is None else f", EE [{', '.join(f'{v:.3f}' for v in self.goal_ee_pos)}]"
         print(f"[goal] loaded {goal_file.name}{pos}")
 
@@ -987,11 +990,6 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                 self._goal_x, cond=None if c_t is None else c_t[:, None])
         self.mu_goal = mu_g[:, -1]
         self.log_var_goal = log_var_g[:, -1]
-
-    def rollout_info_gain_decoded_batch(self, window, action_samples, t0_dist, cond_window=None):
-        if self.obj_fun == 'goal' and self.model.cond_size:
-            self._encode_goal(cond_window[:1, -1])   # same held c_t as the imagined frames
-        return super().rollout_info_gain_decoded_batch(window, action_samples, t0_dist, cond_window)
 
     def _ros_ok(self):
         """False once ROS has shut down; always True when the env doesn't use ROS here."""
