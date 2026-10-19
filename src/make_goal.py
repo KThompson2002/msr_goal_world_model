@@ -1,0 +1,138 @@
+"""
+Make a goal for the ``goal`` planner objective: one native camera frame plus
+the measured EE position it was taken at, saved as ``data/goals/<name>.npz``
+(with a ``.png`` preview next to it).
+
+The image is stored raw, like the episode library, so the trainer runs it
+through the same ``preprocess`` as the training frames. The EE position lets
+a conditional model encode the goal, and lets eval report the distance to it.
+
+    # from a recorded frame (step -1 = the episode's last frame)
+    python -m src.make_goal --library stretch_yz_3hz_v5 --episode 4 --step 37 --name top_right
+
+    # live: teleop the arm to the goal pose, press Enter to capture
+    python -m src.make_goal --config configs_final/hardware_cvae_yz_2 --local --live --name top_right
+
+File contents::
+
+    image    (H, W, 3) uint8   native RGB frame
+    ee_pos   (3,) float32      measured EE [x, y, z] in base_link
+    meta     str               JSON: source, library/episode/step or capture time, recording info
+
+Only numpy, yaml and cv2 are needed, so it runs on the robot laptop.
+
+Author: Kyle Thompson
+"""
+import argparse
+import json
+import time
+from datetime import datetime
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from src.collect import LIBRARY_PATH, PROJECT_ROOT, ask, load_config
+from src.episode_store import EpisodeLibrary
+from src.remote_env import make_hardware_env, uses_ros
+
+GOAL_PATH = PROJECT_ROOT / "data" / "goals"
+SETTLE_SEC = 1.0   # let the arm stop moving before the live capture
+
+
+def from_library(name, episode, step):
+    """Frame ``step`` of episode ``episode`` in library ``name`` -> (image, ee_pos, meta)."""
+    library = EpisodeLibrary(LIBRARY_PATH / name)
+    entry = library.episodes[episode]
+    data = library.load_episode(episode)
+    T = len(data['images'])
+    if not -T <= step < T:
+        raise IndexError(f'step {step} out of range for episode {episode} ({T} frames)')
+    step = step % T
+    if entry.get('max_frame_age') is None:
+        print('WARNING: this episode has no frame ages (recorded before the capture-thread fix); '
+              'its images may lag ee_pos.')
+    meta = {'source': 'library', 'library': name, 'episode': episode, 'file': entry['file'],
+            'step': step, 'recording': library.recording}
+    return data['images'][step], data['ee_pos'][step], meta
+
+
+def from_live(config_name, local, home):
+    """Teleop to the goal pose and capture it -> (image, ee_pos, meta)."""
+    config = load_config(config_name)
+    hw_cfg = dict(config.get('hardware') or {})
+    if local and hw_cfg.get('robot') == 'remote':
+        hw_cfg['robot'] = 'stretch'
+    ros = uses_ros(hw_cfg)
+    if ros:
+        import rclpy
+        from rclpy.signals import SignalHandlerOptions
+        rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+    env = make_hardware_env(hw_cfg)
+    try:
+        if home:
+            env.reset()
+        env.set_mode('teleop')
+        if ask('Drive the arm to the goal pose with the keyboard teleop. '
+               'Enter: capture | q: quit > ').lower() == 'q':
+            raise SystemExit('Quit without saving.')
+        env.set_mode('policy')   # stops the arm
+        time.sleep(SETTLE_SEC)
+        image = env.render(native=True)
+        ee_pos = env.step(None)[0]
+        if image is None:
+            raise RuntimeError('Could not read a frame from the camera')
+        meta = {'source': 'live', 'config': config_name, 'camera': hw_cfg.get('camera'),
+                'resolution': [int(image.shape[0]), int(image.shape[1])],
+                'plane': getattr(env, 'plane', None)}
+        return image, ee_pos, meta
+    finally:
+        env.shutdown()
+        env.destroy_node()
+        if ros:
+            import rclpy
+            if rclpy.ok():
+                rclpy.shutdown()
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Save a goal image + EE position for the goal objective')
+    parser.add_argument('--name', required=True, help='Goal name; saved as data/goals/<name>.npz.')
+    parser.add_argument('--library', help='Take the goal from this library under data/hardware/.')
+    parser.add_argument('--episode', type=int, default=-1, help='Library episode index (default: last).')
+    parser.add_argument('--step', type=int, default=-1, help='Frame within the episode (default: last).')
+    parser.add_argument('--live', action='store_true', help='Capture from the robot instead.')
+    parser.add_argument('--config', help='--live: config under config/ (its hardware: block is used).')
+    parser.add_argument('--local', action='store_true',
+                        help='--live: run the Stretch env in this process even if the config says robot: remote.')
+    parser.add_argument('--no-home', action='store_true', help='--live: start teleop from the current pose.')
+    parser.add_argument('--force', action='store_true', help='Overwrite an existing goal.')
+    args = parser.parse_args()
+
+    if args.live == (args.library is not None):
+        parser.error('give exactly one of --library or --live')
+    if args.live and not args.config:
+        parser.error('--live needs --config')
+    out = GOAL_PATH / f'{args.name}.npz'
+    if out.exists() and not args.force:
+        parser.error(f'{out} exists; use --force to overwrite')
+
+    if args.live:
+        image, ee_pos, meta = from_live(args.config, args.local, home=not args.no_home)
+    else:
+        image, ee_pos, meta = from_library(args.library, args.episode, args.step)
+    ee_pos = np.asarray(ee_pos, dtype=np.float32).reshape(3)
+    if not np.any(ee_pos):
+        raise RuntimeError('EE position is all zeros (TF lookup failed); not saving this goal')
+    meta['created'] = datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
+
+    GOAL_PATH.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(out, image=np.asarray(image, dtype=np.uint8), ee_pos=ee_pos,
+                        meta=np.array(json.dumps(meta)))
+    cv2.imwrite(str(out.with_suffix('.png')), cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
+    print(f'Saved {out} ({image.shape[1]}x{image.shape[0]}, '
+          f'ee_pos [{", ".join(f"{v:.3f}" for v in ee_pos)}]) and a .png preview')
+
+
+if __name__ == '__main__':
+    main()

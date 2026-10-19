@@ -1,0 +1,98 @@
+# Robot eval of a trained hardware model planning toward a goal image:
+# CEM minimizes KL(q(z | predicted frame) || q(z | goal frame)), averaged over
+# the plan horizon (closed_loop.objective: goal). No training.
+#
+#   1. make a goal (data/goals/<name>.npz + .png preview):
+#        python -m src.make_goal --library stretch_yz_3hz_v5 --episode 0 --step 60 --name cup_up
+#        python -m src.make_goal --config configs_final/hardware_cvae_goal_eval --local --live --name cup_up
+#   2. set closed_loop.goal_path below, then on the robot laptop (cbf_filter + ee_velocity running):
+#        python -m src.main --config configs_final/hardware_cvae_goal_eval
+#
+# Writes CL_hardware_<epoch>.mp4 (goal in the last prediction tile),
+# goal_objective_<epoch>.png and eval_saved_state.pt into train.load_path.
+#
+# vae:, loss:, trans: must be identical to the checkpoint's config.yaml (here
+# runs/hardware/hardware_cvae_2) or it won't load; data: and hardware:
+# control_period/max_speed must match what it was trained on (the dataset
+# check refuses a different control_period).
+seed: 2
+vae:
+  enc_latent_size: 256
+  enc_kernel_size: 3
+  dec_kernel_size: 4
+  stride: 2
+  pad: 1
+  conditional: True                 # the goal is encoded with the current EE position (held c_t), like the imagined frames
+  cond_fields: [1, 2]
+  cond_normalize: False
+  cond_low: [-0.9, 0.825]
+  cond_high: [-0.4, 1.3]
+loss:
+  loss_type: rssm
+  image_loss: mse
+  recon_mult: !!float 1e3
+  beta: !!float 7e-5
+  lambda: !!float 1e-3
+  kld_anneal_mode: linear
+trans:
+  stochastic_size: 32
+  deterministic_size: 256
+  past_length: 3
+  pred_length: 3
+  alpha: !!float 8e-5
+  weight_decay: !!float 1e-4
+  control_size: 3
+data:                               # the checkpoint's training library (loaded at startup, not trained on)
+  libraries:
+    - name: stretch_yz_3hz_v2
+  image_size: 64
+  crop: null
+  interpolation: linear             # goal and live frames go through the same 64x64 linear resize
+  frame_skip: 1
+  test_fraction: 0.0
+train:
+  dataset: hardware_stretch_yz_3hz_v2
+  batch_size: 128
+  num_epochs: 100
+  device: cuda:0
+  render: False
+  save: False
+  eval: True
+  plot_freq: 10000
+  train_ratio: 0.9
+  eval_only: True
+  load_path: runs/hardware/hardware_cvae_2
+closed_loop:
+  closed_loop: True
+  policy: hardware                  # routes to the hardware trainer + robot eval rollout
+  hardware: True
+  objective: goal                   # pixel | informative | maxdyn | goal
+  goal_path: cup_up                 # data/goals/cup_up.npz (a bare name), or a path from the repo root
+  eval_num_rollout_steps: 60        # 60 x 0.333 s = 20 s on the robot
+  epochs_warmup: 0
+  num_batches: 100                  # unused in eval; read at startup
+  num_rollout_steps: 100            # unused in eval; read at startup
+  buffer_capacity: 2000             # unused in eval; read at startup
+  plan_horizon: 12
+  samples: 100
+  elite_frac: 0.1
+  iters: 4
+  init_control: random
+  sigma_init: 0.05
+  sigma_min: 0.01
+  alpha: 0.2                        # CEM smoothing: mu = alpha * mu + (1 - alpha) * elite mean
+hardware:
+  robot: stretch                    # stretch | remote
+  plane: yz
+  control_period: 0.333             # = the checkpoint's training data; must exceed CEM time (~0.2-0.75 s)
+  max_hold: 0.5
+  max_speed: 0.05                   # = the checkpoint's training data
+  publish_hz: 20.0
+  camera: /dev/video2
+  image_size: 64
+  log_states: False
+  gripper: True
+  gripper_dwell: 1.0
+  gripper_settle: 1.0
+  host: 127.0.0.1
+  port: 6000

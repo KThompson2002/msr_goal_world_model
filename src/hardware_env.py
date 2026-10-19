@@ -141,9 +141,13 @@ class StretchHardwareEnv(Node):
         self._spin_thread = threading.Thread(target=self._executor.spin, daemon=True)
         self._spin_thread.start()
 
-        self.camera = cv2.VideoCapture(camera)
+        # V4L2 explicitly: a path string otherwise opens with FFMPEG, which queues
+        # frames (measured ~5 s behind) and stamps them relative to stream start
+        self.camera = cv2.VideoCapture(camera, cv2.CAP_V4L2)
         if self.camera.isOpened():
-            self.camera.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            # The capture thread drains the queue, so frames can't go stale; with
+            # 1 buffer the driver drops every other frame (15 fps), with 2 it keeps 30
+            self.camera.set(cv2.CAP_PROP_BUFFERSIZE, 2)
             if camera_resolution is not None:
                 self.camera.set(cv2.CAP_PROP_FRAME_HEIGHT, int(camera_resolution[0]))
                 self.camera.set(cv2.CAP_PROP_FRAME_WIDTH, int(camera_resolution[1]))
@@ -152,6 +156,16 @@ class StretchHardwareEnv(Node):
                 f'{int(self.camera.get(cv2.CAP_PROP_FRAME_HEIGHT))} native')
         else:
             self.get_logger().error(f"Failed to open camera {camera}")
+
+        # Background capture: keep only the newest frame, so render() never
+        # waits on the camera or returns a queued (stale) one
+        self._frame = None          # newest BGR frame
+        self._frame_time = None     # its capture time, time.monotonic() seconds
+        self._frame_cv = threading.Condition()
+        self.last_frame_age = np.nan   # age of the frame the last render() returned, s
+        self._capturing = self.camera.isOpened()
+        self._capture_thread = threading.Thread(target=self._capture_loop, daemon=True)
+        self._capture_thread.start()
 
         self._wait_until_ready(ready_timeout)
 
@@ -258,7 +272,8 @@ class StretchHardwareEnv(Node):
         with self._lock:
             return {'action': self._applied_action(),
                     'gripper_target': int(self._grip_target) if self.gripper else 0,
-                    'finger': self._finger}
+                    'finger': self._finger,
+                    'frame_age': float(self.last_frame_age)}
 
     def step(self, action=None):
         """
@@ -359,16 +374,36 @@ class StretchHardwareEnv(Node):
                 self._grip_time = -np.inf   # settled: the next flip needn't wait out the dwell
         return self._get_observation(), {}
 
-    def render(self, native=False):
+    def _capture_loop(self):
+        """Read frames as fast as the camera delivers them; keep the newest."""
+        while self._capturing:
+            ok, frame = self.camera.read()   # blocks until the next frame (~33 ms at 30 fps)
+            if not ok:
+                time.sleep(0.01)
+                continue
+            # V4L2 buffer timestamp is CLOCK_MONOTONIC in ms; fall back to arrival time
+            ts = self.camera.get(cv2.CAP_PROP_POS_MSEC) / 1000.0 or time.monotonic()
+            with self._frame_cv:
+                self._frame, self._frame_time = frame, ts
+                self._frame_cv.notify_all()
+
+    def render(self, native=False, max_age=0.1):
         """
-        Latest camera frame as an RGB uint8 array: ``(image_size, image_size, 3)``,
-        or the camera's full ``(H, W, 3)`` frame with ``native=True``.
+        Newest camera frame as an RGB uint8 array: ``(image_size, image_size, 3)``,
+        or the camera's full ``(H, W, 3)`` frame with ``native=True``. Returns
+        immediately (the capture thread keeps it current); warns if the newest
+        frame is older than ``max_age`` s. Its age is kept in ``last_frame_age``.
         """
-        self.camera.grab()   # drop the frame buffered during the hold
-        ret, frame = self.camera.read()
-        if not ret:
-            self.get_logger().warn("Failed to read frame from camera")
+        with self._frame_cv:
+            if self._frame is None:   # startup: wait for the first frame
+                self._frame_cv.wait_for(lambda: self._frame is not None, timeout=2.0)
+            frame, ts = self._frame, self._frame_time
+        if frame is None:
+            self.get_logger().warn("No frame from the camera")
             return None
+        self.last_frame_age = time.monotonic() - ts
+        if self.last_frame_age > max_age:
+            self.get_logger().warn(f"Camera frame is {self.last_frame_age * 1000:.0f} ms old")
         frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         if native:
             return frame_rgb
@@ -384,6 +419,8 @@ class StretchHardwareEnv(Node):
             self._mode = 'policy'
         self._set_cmd(np.zeros(2))
         self._executor.shutdown()
+        self._capturing = False
+        self._capture_thread.join(timeout=1.0)
         if self.camera.isOpened():
             self.camera.release()
         cv2.destroyAllWindows()

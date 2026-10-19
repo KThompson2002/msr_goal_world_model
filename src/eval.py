@@ -325,6 +325,7 @@ class Evaluator():
         true_frames, recon_frames, pred_sequences = [], [], []
         plan_obj_vals, cem_costs, env_rew = [], [], []
         last_send = None
+        tick = None    # start of the current control period
         periods, cem_times = [], []
 
         try:
@@ -337,14 +338,16 @@ class Evaluator():
                 cem_times.append(time.time() - tic)
                 act = mu[0].clone()
 
-                # Wait out the control period, then capture frame k right before its action starts
-                if last_send is not None:
-                    time.sleep(max(0.0, last_send + trainer.control_period - time.time()))
+                # Wait out the control period (start to start, so render/step time
+                # doesn't add to it), then capture frame k right before its action starts
+                if tick is not None:
+                    time.sleep(max(0.0, tick + trainer.control_period - time.time()))
+                tick = time.time()
                 raw = env.render()
                 if raw is None:
                     print(f"No image from the robot at step {step_idx}; stopping the arm and replanning")
                     env.step(np.zeros(trainer.action_dim))
-                    last_send = None
+                    last_send = tick = None
                     continue
                 obs, rew, _, _, _ = env.step(act.cpu().numpy())
                 now = time.time()

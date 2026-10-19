@@ -20,6 +20,7 @@ Each episode holds T records:
     gripper_target  (T,) int64            +1 open / -1 closed, 0 without a gripper
     finger          (T,) float32          measured finger joint position (NaN if unknown)
     t               (T,) float64          time.time() when action k was sent
+    frame_age       (T,) float32          s between frame k's capture and its read (NaN if unknown)
 
 Alignment: frame k is captured right before action k is sent and ``ee_pos[k]``
 is read as it starts, so frame k+1 shows the result of action k. The last
@@ -163,6 +164,7 @@ class EpisodeRecorder:
             'gripper_target': int(info.get('gripper_target', 0)),
             'finger': float(info.get('finger', np.nan)),
             't': float(t),
+            'frame_age': float(info.get('frame_age', np.nan)),
         })
 
     def set_last_action(self, action):
@@ -181,13 +183,16 @@ class EpisodeRecorder:
             'gripper_target': np.array([x['gripper_target'] for x in r], dtype=np.int64),
             'finger': np.array([x['finger'] for x in r], dtype=np.float32),
             't': np.array([x['t'] for x in r], dtype=np.float64),
+            'frame_age': np.array([x['frame_age'] for x in r], dtype=np.float32),
         }
         dt = np.diff(arrays['t'])
+        age = arrays['frame_age'][np.isfinite(arrays['frame_age'])]
         entry = {
             'source': self.source,
             'length': len(r),
             'created': self.created,
             'mean_period': float(dt.mean()) if len(dt) else None,   # vs recording.control_period
+            'max_frame_age': float(age.max()) if len(age) else None,   # s; ~0.033 at 30 fps
             **self.meta, **meta,
         }
         self.records = []

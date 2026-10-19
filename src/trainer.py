@@ -41,6 +41,7 @@ from src.data_gen.gen_fetch import (
 )
 from src.eval import Evaluator, Plotter
 from src.model.loss import RSSMLoss
+from src.preprocess import data_cfg_with_defaults, preprocess
 from src.replay_buffer import ReplayBuffer
 from src.utils import cond_fields, set_seed
 
@@ -875,8 +876,16 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         self.plan_horizon = self.closed_cfg.get('plan_horizon', self.pred_length)
 
         self.eval_num_rollout_steps = config['closed_loop'].get('eval_num_rollout_steps', self.num_rollout_steps)
-        #### CAN CHANGE THIS HERE TO DETERMINE IF WANT TO DO MAXDYN OR INFORMATIVE
-        self.obj_fun = "pixel"
+        # CEM objective (closed_loop.policy is 'hardware' here, so it has its own key);
+        # 'goal' plans toward closed_loop.goal_path (see src/make_goal.py)
+        self.obj_fun = self.closed_cfg.get('objective', 'pixel')
+        if self.obj_fun not in ('pixel', 'informative', 'maxdyn', 'goal'):
+            raise ValueError(f"closed_loop.objective must be pixel | informative | maxdyn | goal, "
+                             f"got '{self.obj_fun}'")
+        self.goal_image = None
+        self.goal_ee_pos = None
+        if self.obj_fun == 'goal':
+            self._load_goal(self.closed_cfg.get('goal_path'))
 
         # Pre-populate replay buffer with hardware dataset
         # Buffers for saving dataset from pre-populate
@@ -932,6 +941,57 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                 )
 
             print(f"Replay buffer initialized with {self.replay_buffer.size} samples")
+
+    def _load_goal(self, goal_path):
+        """
+        Load a goal made by ``src/make_goal.py`` (``data/goals/<name>.npz``: native
+        image + measured EE position), or a plain image file for an unconditional
+        model. The image goes through the same ``preprocess`` as the library
+        frames. An unconditional model encodes it once here; a conditional one
+        re-encodes it with the held ``c_t`` of each plan (:meth:`_encode_goal`),
+        so the goal KL compares images, not the current vs. goal position.
+        """
+        if not goal_path:
+            raise ValueError("closed_loop.objective 'goal' needs closed_loop.goal_path")
+        goal_file = Path(goal_path)
+        if not goal_file.is_absolute():
+            goal_file = PROJECT_ROOT / goal_file
+        if not goal_file.exists() and goal_file.suffix == '':
+            goal_file = DATA_PATH / 'goals' / f'{goal_path}.npz'   # bare goal name
+        if not goal_file.exists():
+            raise FileNotFoundError(f"goal_path not found: {goal_file}")
+
+        if goal_file.suffix == '.npz':
+            with np.load(goal_file) as goal:
+                raw, self.goal_ee_pos = goal['image'], goal['ee_pos'].astype(np.float32)
+        else:
+            import imageio.v3 as iio
+            raw = iio.imread(str(goal_file))[..., :3]   # drop alpha if present
+            if self.model.cond_size:
+                raise ValueError('a conditional model needs an .npz goal with its EE position '
+                                 '(make one with src/make_goal.py)')
+        g = preprocess(raw, data_cfg_with_defaults(self.config.get('data')))   # [3, h, w]
+        if tuple(g.shape[1:]) != tuple(self.in_image_shape[1:]):   # in_image_shape stacks the past in channels
+            raise ValueError(f'goal preprocesses to {tuple(g.shape[1:])}, model expects {tuple(self.in_image_shape[1:])}')
+        self.goal_image = g                                                     # for the eval video
+        self._goal_x = g[None, None].to(self.device)                            # [1, 1, 3, h, w]
+        if not self.model.cond_size:
+            self._encode_goal(None)
+        pos = '' if self.goal_ee_pos is None else f", EE [{', '.join(f'{v:.3f}' for v in self.goal_ee_pos)}]"
+        print(f"[goal] loaded {goal_file.name}{pos}")
+
+    def _encode_goal(self, c_t):
+        """Goal posterior ``(mu_goal, log_var_goal)`` ``[1, Z]``, with condition ``c_t`` ``[1, cond]``."""
+        with torch.no_grad():
+            mu_g, log_var_g, _ = self.model.encode_posterior(
+                self._goal_x, cond=None if c_t is None else c_t[:, None])
+        self.mu_goal = mu_g[:, -1]
+        self.log_var_goal = log_var_g[:, -1]
+
+    def rollout_info_gain_decoded_batch(self, window, action_samples, t0_dist, cond_window=None):
+        if self.obj_fun == 'goal' and self.model.cond_size:
+            self._encode_goal(cond_window[:1, -1])   # same held c_t as the imagined frames
+        return super().rollout_info_gain_decoded_batch(window, action_samples, t0_dist, cond_window)
 
     def _ros_ok(self):
         """False once ROS has shut down; always True when the env doesn't use ROS here."""
@@ -1011,6 +1071,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         mu = self.init_control.clone()
         sigma = self.sigma.clone()
         last_send = None
+        tick = None    # start of the current control period
         num_sent = 0   # actions sent this rollout (state log step index)
         log_pending = False   # teleop: last state log record still needs its action
         cem_times = []
@@ -1042,10 +1103,12 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                 act = mu[0].clone()
                 cem_times.append(time.time() - tic)
 
-            # Wait out the rest of the control period, then capture the frame
-            # for this action right before it starts
-            if last_send is not None:
-                time.sleep(max(0.0, last_send + self.control_period - time.time()))
+            # Wait out the rest of the control period (start to start, so render/step
+            # time doesn't add to it), then capture the frame for this action right
+            # before it starts
+            if tick is not None:
+                time.sleep(max(0.0, tick + self.control_period - time.time()))
+            tick = time.time()
             img = self.env.render()
             if teleop:
                 # Command averaged over the period that just ended = previous frame's action

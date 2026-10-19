@@ -94,11 +94,13 @@ def run_episode(env, rec, num_steps, period, policy=None, desc=''):
             print('Waiting for teleop input...')
         env.take_applied()   # start the action average at the first frame
     truncated = False
-    last_send = None
+    tick = None
     try:
         for step in tqdm(range(num_steps), desc=desc):
-            if last_send is not None:
-                time.sleep(max(0.0, last_send + period - time.time()))
+            # Steps are period apart start to start, so render/step time doesn't add to them
+            if tick is not None:
+                time.sleep(max(0.0, tick + period - time.time()))
+            tick = time.time()
             frame = env.render(native=True)
             if teleop and len(rec):
                 # Command averaged over the period that just ended = previous frame's action
@@ -115,7 +117,7 @@ def run_episode(env, rec, num_steps, period, policy=None, desc=''):
             rec.add(frame, obs, info.get('action', act), t=last_send, info=info)
         if teleop and not truncated and len(rec):
             # Let the last action run its full period so its average is comparable
-            time.sleep(max(0.0, last_send + period - time.time()))
+            time.sleep(max(0.0, tick + period - time.time()))
             rec.set_last_action(env.take_applied())
     finally:
         if teleop:
