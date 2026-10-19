@@ -1228,7 +1228,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
 
             # Forward pass
             with torch.cuda.amp.autocast():
-                train_return = self.model(x, x_next, u, c)
+                # train_return = self.model(x, x_next, u, c)
                 train_return = self.model(x, x_next, u, c)
                 train_return['x'] = x
                 train_return['x_next'] = x_next

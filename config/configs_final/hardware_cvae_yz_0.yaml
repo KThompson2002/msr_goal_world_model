@@ -69,12 +69,41 @@ train:
   eval_only: False
 closed_loop:
   closed_loop: True
-  policy: hardware_offline   # hardware trainer's gradient step on recorded data; no robot
+  policy: hardware   # hardware trainer's gradient step on recorded data; no robot
+  hardware: True
   num_batches: 100           # gradient steps per epoch (batch_size windows each)
-  num_rollout_steps: 100     # unused offline; read by the startup banner
+  plan_horizon: 12
+  num_rollout_steps: 200     # unused offline; read by the startup banner
   buffer_capacity: 2000      # unused offline (buffer is sized to the data); read by the banner
+  samples: 100
+  elite_frac: 0.1
+  iters: 4
+  init_control: random
+  sigma_init: 0.05
+  sigma_min: 0.01
+  alpha: 0.2    # unused offline (buffer is sized to the data); read by the banner
 # Only read for the data check: the library must step at control_period
 # (recorded period * frame_skip), the rate the robot eval will run at.
+# hardware:
+#   control_period: 0.333
+#   image_size: 64
 hardware:
-  control_period: 0.333
+  robot: stretch             # stretch | wx200 | remote (trainer on the GPU server; src/env_server.py on the laptop)
+  plane: yz                  # must match cbf_filter.launch.py plane:=
+  control_period: 0.333        # s per action (5 Hz) for trainer and scan; must exceed CEM planning time
+  max_hold: 0.5              # s; safety stop if no new action arrives within this time
+  max_speed: 0.05            # m/s per-axis action clip; ee_velocity saturates near 0.1
+  publish_hz: 20.0           # command republish rate (watchdog is 0.25 s)
+  camera: /dev/video2
   image_size: 64
+  log_states: True           # save each captured frame + EE [x,y,z] (run_path/state_log.pt, data/hardware/<dataset>_state_log.pt for the scan)
+  gripper: True              # adds the gripper action component (needs trans.control_size: 3)
+  gripper_dwell: 1.0         # s; gripper flips sooner than this after the last one are ignored
+  gripper_settle: 1.0        # s; reset waits this long after reopening the gripper
+  # Keyboard teleop, run remapped: keyboard_teleop --ros-args -r /velocity_pub/vel_command:=/teleop/vel_command
+  # teleop_topic: /teleop/vel_command
+  # teleop_hold: 0.25          # s a teleop key command stays in effect (matches the ee_velocity watchdog)
+  # Remote only: env server address as seen by the trainer (SSH tunnel end).
+  # The env server reads the robot-side keys above and ignores these.
+  host: 127.0.0.1
+  port: 6000
