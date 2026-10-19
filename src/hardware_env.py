@@ -141,7 +141,8 @@ class StretchHardwareEnv(Node):
         self._spin_thread = threading.Thread(target=self._executor.spin, daemon=True)
         self._spin_thread.start()
 
-        self.camera = cv2.VideoCapture(camera)
+        # self.camera = cv2.VideoCapture(camera)
+        self.camera = cv2.VideoCapture(camera, cv2.CAP_V4L2)
         if self.camera.isOpened():
             self.camera.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             if camera_resolution is not None:
