@@ -1,0 +1,119 @@
+# Offline training of the conditional VAE (CVAE) world model on an episode
+# library, no robot: same as hardware_offline_yz_0 plus vae.conditional.
+# Saves to runs/hardware/hardware_cvae_<seed>.
+#
+# The condition is the measured EE position (base_link) of each observed frame,
+# from the library's ee_pos. It goes into the encoder per frame; the last
+# observed one, c_t, is held over the whole imagined horizon as an extra GRU
+# input (next to the action) and decoder input, so no future position is ever
+# needed (same inputs in training and on the robot).
+#
+# Evaluate on the robot afterwards with a closed-loop config whose vae: and
+# trans: blocks are identical (so the checkpoint loads), a data: block, and:
+#   train.load_path: runs/hardware/hardware_cvae_0
+#   train.eval_only: True
+# Config
+seed: 4
+# Encoder/Decoder
+vae:
+  enc_latent_size: 256
+  enc_kernel_size: 3
+  dec_kernel_size: 4
+  stride: 2
+  pad: 1
+  conditional: True                 # CVAE on the measured EE position
+  cond_fields: [1, 2]               # indices into ee_pos [x, y, z]: y, z (x is held by the plane controller)
+  cond_normalize: False             # False: raw base_link metres | True: map [cond_low, cond_high] to [-1, 1]
+  cond_low: [-0.9, 0.825]           # CBF box (y, z), only read with cond_normalize
+  cond_high: [-0.4, 1.3]
+# Loss hyperparams
+loss:
+  loss_type: rssm         # Loss type to use: mse | uncertainty  # TODO: Change this setup for rssm
+  image_loss: mse                   # Image reconstruction loss type: mse | nll
+  recon_mult: !!float 1e3           # MSE Reconstruction loss multiplier
+  beta: !!float 7e-5               # Standard Gaussian KL multiplier
+  lambda: !!float 1e-3              # Transition KL multiplier
+  kld_anneal_mode: linear           # Beta annealing mode: const | linear
+# Transition model hyperparams
+trans:
+  stochastic_size: 32                # Stochastic state model latent dim
+  deterministic_size: 256             # Deterministic state model latent dim
+  past_length: 3                    # Length of image history passed into encoder
+  pred_length: 4                    # Length of image prediction horizon
+  alpha: !!float 8e-5               # Learning rate
+  weight_decay: !!float 1e-4        # Adam optimizer weight decay
+  control_size: 3                   # [dy, dz, gripper]; 2 drops the gripper field from the library actions
+# Training data: episode libraries (src/dataset.py SequenceDataset); windows are
+# built at load time from trans:/data:, so the same recordings serve any variant.
+data:
+  libraries:
+    - name: stretch_yz_3hz_v6       # data/hardware/stretch_yz_3hz_v1/
+      # sources: [teleop]            # optional: only these sources (teleop | scan | random)
+      # episodes: [0, 1, 2]          # optional: only these manifest positions
+  image_size: 64                    # keep = hardware.image_size: the robot eval's control loop sees 64x64 render() frames
+  crop: null                        # keep null for the same reason (until the control loop uses src/preprocess.py)
+  interpolation: linear             # linear matches env.render()
+  frame_skip: 1                     # model step = recorded step * frame_skip; must match hardware.control_period
+  test_fraction: 0.0                # held-out episodes (nothing scores them yet; eval is on the robot)
+# Training settings
+train:
+  dataset: hardware_stretch_yz_3hz_v6   # Run name only with a data: block (leading 'hardware' token is the env name)
+  batch_size: 128
+  num_epochs: 100             # Full passes over the library windows (~8 batches each for ~1000 windows)
+  device: cuda:0             # cpu | cuda:0 | cuda:1 | cuda:2
+  render: False              # Whether to render live interactive training plot, or simply save after training is finished
+  save: True                 # Whether to save final trained model and training plot
+  eval: True                 # Builds the evaluator; the robot eval itself is a separate eval_only run
+  plot_freq: 10000           # Frequency to update the plot, in timesteps
+  train_ratio: 0.9           # Only used without a data: block (data.test_fraction replaces it)
+  # load_path: runs/hardware/hardware_cvae_2
+  eval_only: False
+  checkpoint_freq: 5         # write run_path/checkpoint.pt every N epochs (0: only on exit); needs save: True
+  resume: False              # True + load_path: <this run's directory> continues it from checkpoint.pt
+closed_loop:
+  closed_loop: True
+  policy: hardware  # hardware trainer's gradient step on recorded data; no robot
+  objective: pixel
+  hardware: True
+  epochs_warmup: 0
+  num_batches: 100           # gradient steps per epoch (batch_size windows each)
+  plan_horizon: 12
+  num_rollout_steps: 100
+  buffer_capacity: 2000
+  samples: 100
+  elite_frac: 0.1
+  iters: 4
+  init_control: random
+  sigma_init: 0.05
+  sigma_min: 0.01
+  alpha: 0.2
+  teleop_epochs: 0                  # epochs per teleop_cycle driven by the keyboard teleop instead of CEM; 0 disables (demos are in scan: instead)
+  teleop_cycle: 10
+  teleop_at_start: False
+# Only read for the data check: the library must step at control_period
+# (recorded period * frame_skip), the rate the robot eval will run at.
+# hardware:
+#   control_period: 0.333
+#   image_size: 64
+
+hardware:
+  robot: stretch            # stretch | wx200 | remote (trainer on the GPU server; src/env_server.py on the laptop)
+  plane: yz                  # must match cbf_filter.launch.py plane:=
+  control_period: 0.25        # s per action (5 Hz) for trainer and scan; must exceed CEM planning time
+  max_hold: 0.5              # s; safety stop if no new action arrives within this time
+  max_speed: 0.05            # m/s per-axis action clip; ee_velocity saturates near 0.1
+  publish_hz: 20.0           # command republish rate (watchdog is 0.25 s)
+  camera: /dev/video2
+  image_size: 64
+  log_states: True           # save each captured frame + EE [x,y,z] (run_path/state_log.pt, data/hardware/<dataset>_state_log.pt for the scan)
+  gripper: True              # adds the gripper action component (needs trans.control_size: 3)
+  gripper_dwell: 1.0         # s; gripper flips sooner than this after the last one are ignored
+  gripper_settle: 1.0        # s; reset waits this long after reopening the gripper
+  gripper_deadband: 0.5      # |g| <= 0.5 * max_speed keeps the gripper as it is (the planner must commit to flip it)
+  # Keyboard teleop, run remapped: keyboard_teleop --ros-args -r /velocity_pub/vel_command:=/teleop/vel_command
+  # teleop_topic: /teleop/vel_command
+  # teleop_hold: 0.25          # s a teleop key command stays in effect (matches the ee_velocity watchdog)
+  # Remote only: env server address as seen by the trainer (SSH tunnel end).
+  # The env server reads the robot-side keys above and ignores these.
+  host: 127.0.0.1
+  port: 6000

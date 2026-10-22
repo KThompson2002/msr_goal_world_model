@@ -75,6 +75,26 @@ class ReplayBuffer:
         self.ptr = (self.ptr + 1) % self.capacity
         self.size = min(self.size + 1, self.capacity)
 
+    def state_dict(self):
+        """Stored transitions (on the CPU) and the ring position, for a training checkpoint."""
+        n = self.size
+        return {'capacity': self.capacity, 'ptr': self.ptr, 'size': n,
+                **{k: getattr(self, k)[:n].cpu() for k in ('X', 'U', 'rewards', 'X_next', 'dones', 'C')}}
+
+    def load_state_dict(self, state):
+        """Restore what :meth:`state_dict` saved; the buffer must have the same capacity and shapes."""
+        if state['capacity'] != self.capacity:
+            raise ValueError(f"checkpoint replay buffer has capacity {state['capacity']}, "
+                             f"this one {self.capacity} (keep closed_loop.buffer_capacity when resuming)")
+        n = state['size']
+        for k in ('X', 'U', 'rewards', 'X_next', 'dones', 'C'):
+            dst = getattr(self, k)
+            if state[k].shape[1:] != dst.shape[1:]:
+                raise ValueError(f'checkpoint replay buffer {k} is {tuple(state[k].shape[1:])} per '
+                                 f'transition, this one {tuple(dst.shape[1:])}')
+            dst[:n] = state[k].to(self.device)
+        self.ptr, self.size = state['ptr'], n
+
     def sample(
         self, batch_size: int
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:

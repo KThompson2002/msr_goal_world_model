@@ -119,6 +119,12 @@ def _has_env(trainer):
     return getattr(trainer, 'env', None) is not None
 
 
+def _save_checkpoint(trainer, config):
+    """Resumable checkpoint (train.resume), for the trainers that support it."""
+    if config['train']['save'] and trainer.supports_resume:
+        trainer.save_checkpoint(config['run_path'])
+
+
 def _save_on_exit(trainer, config_save, config, start_time, reason):
     """Shared save-and-maybe-eval path used by all exit branches of ``main``."""
     if not config['train']['save']:
@@ -126,7 +132,8 @@ def _save_on_exit(trainer, config_save, config, start_time, reason):
         return
     config_save['runtime'] = format_time(time.perf_counter() - start_time)
     trainer.save(config_save, config['run_path'])
-    if config['train']['eval'] and _has_env(trainer):
+    _save_checkpoint(trainer, config)
+    if config['train']['eval'] and _has_env(trainer) and not trainer.interrupted:
         trainer.evaluate(config['run_path'])
     print(f'\n{reason}, saving current checkpoint')
 
@@ -198,6 +205,11 @@ def main():
     # Model (from scratch or checkpoint)
     model = _build_model(config, device)
     load_path = config['train'].get('load_path', None)
+    # train.resume: continue load_path's run from its checkpoint.pt (model, optimizer,
+    # loss history, epoch, replay buffer); plain load_path only starts from its weights
+    resume = config['train'].get('resume', False)
+    if resume and load_path is None:
+        raise ValueError('train.resume needs train.load_path (the run directory to continue)')
     if load_path is None:
         print('Training model from scratch\n')
         config['run_path'].mkdir(parents=True, exist_ok=True)
@@ -205,14 +217,21 @@ def main():
         curr_epoch = 0
     else:
         load_path = load_path.split("model.pt")[0] if load_path.endswith('model.pt') else load_path
-        model_path = load_path + '/model.pt'
-        model.load_state_dict(torch.load(model_path))
         config['run_path'] = PROJECT_ROOT / Path(load_path)
-        with open(config['run_path'] / 'config.yaml', "r") as f:
-            loaded_config = yaml.safe_load(f)
-        curr_epoch = loaded_config['train']['num_epochs']
         config_save['load_path'] = config['run_path']
-        print(f'Loading model from checkpoint: {model_path} at epoch {curr_epoch}\n')
+        curr_epoch = 0
+        if resume:
+            checkpoint_path = config['run_path'] / 'checkpoint.pt'
+            if not checkpoint_path.exists():
+                raise FileNotFoundError(f'train.resume: no {checkpoint_path} (written every train.checkpoint_freq '
+                                        f'epochs and on exit when train.save is True)')
+        else:
+            model_path = load_path + '/model.pt'
+            model.load_state_dict(torch.load(model_path))
+            with open(config['run_path'] / 'config.yaml', "r") as f:
+                loaded_config = yaml.safe_load(f)
+            curr_epoch = loaded_config['train']['num_epochs']
+            print(f'Loading model from checkpoint: {model_path} at epoch {curr_epoch}\n')
 
     # Trainer
     trainer = _build_trainer(dataset, model, config, device)
@@ -220,6 +239,11 @@ def main():
         config_save['env_interactions'] = trainer.num_env_inters
         config_save['train_interactions'] = trainer.num_train_inters
     trainer.curr_epoch = curr_epoch
+    if resume:
+        if not trainer.supports_resume:
+            raise ValueError(f'train.resume is only supported by the hardware trainers, '
+                             f'not {type(trainer).__name__}')
+        trainer.load_checkpoint(checkpoint_path)
 
     if config['train'].get('eval_only', False):
         print('*** EVAL ONLY ***')
@@ -237,10 +261,15 @@ def main():
         config_save['runtime'] = format_time(time.perf_counter() - start_time)
         if config['train']['save']:
             trainer.save(config_save, config['run_path'])
+        _save_checkpoint(trainer, config)
         if not _has_env(trainer):
             # Offline training: evaluate on the robot afterwards with a closed-loop
             # config that sets train.load_path to this run and eval_only: True
             print(f"\nOffline training done; no env to evaluate in. Model: {config['run_path']}")
+        elif trainer.interrupted:
+            # Paused with Ctrl-C: continue later with train.resume: True
+            print(f"\nTraining paused after {trainer.epochs_done}/{trainer.num_epochs} epochs; "
+                  f"skipping the robot eval. Resume with train.load_path: {config['run_path']} and train.resume: True")
         else:
             if config['train']['eval']:
                 trainer.evaluate(config['run_path'])

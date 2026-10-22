@@ -69,6 +69,26 @@ class StateLog:
             action = action.detach().cpu().numpy()
         return np.asarray(action, dtype=np.float32).copy()
 
+    @classmethod
+    def load(cls, path):
+        """Read back a log written by :meth:`save` (to keep appending to it after a resume)."""
+        d = torch.load(path, weights_only=False)
+        log = cls()
+        for i in range(len(d['phase'])):
+            log.records.append({
+                'image': d['images'][i].numpy(),
+                'ee_pos': d['ee_pos'][i].numpy(),
+                'action': d['action'][i].numpy(),
+                'epoch': int(d['epoch'][i]),
+                'rollout': int(d['rollout'][i]),
+                'step': int(d['step'][i]),
+                't': float(d['t'][i]),
+                'gripper_target': int(d['gripper_target'][i]),
+                'finger': float(d['finger'][i]),
+                'phase': d['phase'][i],
+            })
+        return log
+
     def save(self, path):
         """Write the whole log to ``path``, replacing any previous save."""
         if not self.records:

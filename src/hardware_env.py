@@ -18,9 +18,10 @@ term. Because that keepalive would otherwise defeat the watchdog, the timer
 zeroes any command older than ``max_hold`` (stalled trainer, dropped link).
 The node is spun by its own executor thread; callers must not spin it.
 
-Gripper: ``g`` is on the velocity scale (+-``max_speed``). ``g > 0`` sets the
-target to open, ``g < 0`` to closed and ``g == 0`` keeps it, so stop commands
-never move the gripper. Flips within ``gripper_dwell`` s of the last one are
+Gripper: ``g`` is on the velocity scale (+-``max_speed``). ``g`` above
+``gripper_deadband * max_speed`` sets the target to open, below minus that to
+closed, and anything inside the band keeps it, so stop commands and undecided
+planner means never move the gripper. Flips within ``gripper_dwell`` s of the last one are
 ignored. Every published message carries the current target (cbf_filter only
 forwards changes). The action reported in ``info['action']`` is the command in
 effect, with ``g`` as the binarized target (+-``max_speed``).
@@ -77,6 +78,8 @@ class StretchHardwareEnv(Node):
         gripper: Add the gripper action component (action becomes 3D).
         gripper_dwell: Seconds after a gripper flip during which further flips
             are ignored (an open/close takes about a second).
+        gripper_deadband: Fraction of ``max_speed`` around 0 where ``g`` keeps
+            the current gripper target (0 flips on any nonzero ``g``).
         gripper_settle: Seconds ``reset`` waits after reopening a closed gripper.
         teleop_topic: Topic the remapped keyboard teleop publishes on.
         teleop_hold: Seconds a teleop command stays in effect without a new message.
@@ -86,7 +89,7 @@ class StretchHardwareEnv(Node):
 
     def __init__(self, plane='yz', max_hold=0.5, max_speed=0.05, publish_hz=20.0,
                  camera='/dev/video2', image_size=64, camera_resolution=None, ready_timeout=10.0,
-                 gripper=False, gripper_dwell=1.0, gripper_settle=1.0,
+                 gripper=False, gripper_dwell=1.0, gripper_settle=1.0, gripper_deadband=0.5,
                  teleop_topic='/teleop/vel_command', teleop_hold=0.25):
         super().__init__('stretch_hardware_env')
         if plane not in self.AXES:
@@ -99,6 +102,9 @@ class StretchHardwareEnv(Node):
         self.gripper = bool(gripper)
         self.gripper_dwell = float(gripper_dwell)
         self.gripper_settle = float(gripper_settle)
+        if not 0.0 <= gripper_deadband < 1.0:
+            raise ValueError(f'gripper_deadband must be in [0, 1), got {gripper_deadband}')
+        self.grip_threshold = float(gripper_deadband) * self.max_speed   # |g| at or below keeps the target
         self.teleop_hold = float(teleop_hold)
         self.action_dim = 3 if self.gripper else 2
 
@@ -287,7 +293,7 @@ class StretchHardwareEnv(Node):
         """
         if action is not None and self._mode == 'policy':
             a = np.clip(action, self.action_space.low, self.action_space.high).astype(np.float32)
-            if self.gripper and a[2] != 0.0:
+            if self.gripper and abs(a[2]) > self.grip_threshold:
                 with self._lock:
                     self._request_gripper(GRIPPER_OPEN if a[2] > 0 else GRIPPER_CLOSED)
             self._set_cmd(a[:2])

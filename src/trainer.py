@@ -20,6 +20,7 @@ This module contains:
 Authors: Jared Berry
 """
 import os
+import random
 import time
 from pathlib import Path
 
@@ -132,6 +133,76 @@ class BaseTrainer():
                 dataset_name=config['train']['dataset'],
             )
         self.curr_epoch = 0
+        # Checkpoints (train.checkpoint_freq / train.resume; hardware trainers)
+        self.start_epoch = 0        # first epoch learn() runs (set by load_checkpoint)
+        self.epochs_done = 0        # epochs finished; what a checkpoint resumes from
+        self.interrupted = False    # learn() ended on Ctrl-C (main skips the final eval)
+        self.checkpoint_freq = int(config['train'].get('checkpoint_freq', 0))
+
+    supports_resume = False         # trainers whose learn() continues from start_epoch
+    CHECKPOINT_NAME = 'checkpoint.pt'
+
+    def save_checkpoint(self, run_path=None):
+        """
+        Write everything needed to continue training to ``run_path/checkpoint.pt``:
+        model, optimizer, loss history, RNG states and the epochs finished, plus
+        the trainer's own state (:meth:`_checkpoint_extra`). No AMP loss scaler:
+        the hardware train() starts a fresh one every epoch anyway.
+        """
+        run_path = Path(run_path or self.config['run_path'])
+        run_path.mkdir(parents=True, exist_ok=True)
+        state = {
+            'epoch': self.epochs_done,
+            'num_epochs': self.num_epochs,
+            'model': self.model.state_dict(),
+            'optimizer': self.model_optimizer.state_dict(),
+            'plotter': self.plotter.state_dict(),
+            'rng': {'python': random.getstate(), 'numpy': np.random.get_state(),
+                    'torch': torch.get_rng_state(),
+                    'cuda': torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None},
+            **self._checkpoint_extra(),
+        }
+        path = run_path / self.CHECKPOINT_NAME
+        tmp = path.with_name(path.name + '.tmp')
+        torch.save(state, tmp)
+        os.replace(tmp, path)   # a kill mid-save leaves the previous checkpoint intact
+        print(f'Saved checkpoint to {path} ({self.epochs_done}/{self.num_epochs} epochs done)')
+
+    def load_checkpoint(self, path):
+        """Restore a :meth:`save_checkpoint` file; learn() then continues from its epoch."""
+        state = torch.load(path, map_location='cpu', weights_only=False)
+        self.model.load_state_dict(state['model'])
+        self.model_optimizer.load_state_dict(state['optimizer'])
+        self.plotter.load_state_dict(state['plotter'])
+        self._restore_extra(state)
+        rng = state['rng']
+        random.setstate(rng['python'])
+        np.random.set_state(rng['numpy'])
+        torch.set_rng_state(rng['torch'])
+        if rng['cuda'] is not None and torch.cuda.is_available() and len(rng['cuda']) == torch.cuda.device_count():
+            torch.cuda.set_rng_state_all(rng['cuda'])
+        self.start_epoch = self.epochs_done = self.curr_epoch = state['epoch']
+        print(f"Resuming from {path}: {state['epoch']}/{self.num_epochs} epochs done")
+        if state['num_epochs'] != self.num_epochs and self.config['loss'].get('kld_anneal_mode') == 'linear':
+            print(f"Warning: train.num_epochs changed from {state['num_epochs']} to {self.num_epochs}; "
+                  f"the linear KL anneal (beta * (epoch+1) / num_epochs) is rescaled from here on")
+        if state['epoch'] >= self.num_epochs:
+            print(f'Warning: all {self.num_epochs} epochs are done; raise train.num_epochs to train further')
+
+    def _checkpoint_extra(self):
+        """Trainer-specific checkpoint entries (merged into the checkpoint dict)."""
+        return {}
+
+    def _restore_extra(self, state):
+        """Restore what :meth:`_checkpoint_extra` saved."""
+        pass
+
+    def _end_epoch(self, epoch):
+        """Mark ``epoch`` finished and write the periodic checkpoint (train.checkpoint_freq)."""
+        self.epochs_done = epoch + 1
+        if (self.checkpoint_freq > 0 and self.config['train']['save']
+                and self.epochs_done % self.checkpoint_freq == 0):
+            self.save_checkpoint()
 
     def collect_rollouts(self, *args, **kwargs):
         pass
@@ -895,7 +966,9 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         self.data_next = torch.zeros((self.num_rollout_steps * self.num_epochs, self.pred_length, 3, *self.in_image_shape[1:]), dtype=torch.float32)
         self._prepop_prev, self._prepop_next, self._prepop_act = [], [], []
         # print(f"Pre-loading replay buffer with {len(self.dataset)} samples from hardware dataset...")
-        if config['train'].get('eval_only', False) == False and config['closed_loop']['epochs_warmup'] < 0:
+        # (not on a resume: the checkpoint brings its own buffer)
+        if (config['train'].get('eval_only', False) == False and config['closed_loop']['epochs_warmup'] < 0
+                and not config['train'].get('resume', False)):
             print("Initializing buffer with random rollouts...")
             loop_steps = self.batch_size # self.config['closed_loop']['buffer_capacity'] // 40
             self.num_rollout_steps = loop_steps
@@ -997,6 +1070,23 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
             return True
         import rclpy
         return rclpy.ok()
+
+    supports_resume = True
+
+    def _checkpoint_extra(self):
+        # The replay buffer holds the robot rollouts collected so far; the state
+        # log is already on disk (run_path/state_log.pt), reloaded on resume
+        return {'replay_buffer': self.replay_buffer.state_dict(),
+                'num_logged_rollouts': self.num_logged_rollouts}
+
+    def _restore_extra(self, state):
+        self.replay_buffer.load_state_dict(state['replay_buffer'])
+        self.num_logged_rollouts = state['num_logged_rollouts']
+        log_path = Path(self.config['run_path']) / "state_log.pt"
+        if self.state_log is not None and log_path.exists():
+            # Keep appending to it; the next save would otherwise overwrite it with only the new records
+            self.state_log = StateLog.load(log_path)
+            print(f"Continuing the state log ({len(self.state_log)} records) in {log_path}")
 
     def test_reset_cb(self, msg):
         """
@@ -1266,11 +1356,11 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
     def learn(self):
         try:
             model_loss = 0.0
-            pbar = tqdm(range(self.num_epochs), desc="Training")
+            pbar = tqdm(range(self.start_epoch, self.num_epochs), desc="Training")
             if self.stop_requested or not self._ros_ok():
                 print("Stop requested, ending learning loop.")
                 return
-            for epoch in range(self.num_epochs):
+            for epoch in range(self.start_epoch, self.num_epochs):
                 if self.stop_requested or not self._ros_ok():
                     print("Stop requested, ending learning loop.")
                     break
@@ -1294,9 +1384,13 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                     if self.config['train']['eval']: self.evaluate(self.config['run_path'])
                     self.model.train()
                 self.plotter.save(self.config['run_path'])
+                if self.stop_requested or not self._ros_ok():
+                    break   # cut short: not a finished epoch
+                self._end_epoch(epoch)
 
             pbar.close()
         except KeyboardInterrupt:
+            self.interrupted = True
             print('Manual interrupt occured, ending training')
 
 
@@ -1329,11 +1423,19 @@ class HardwareOfflineTrainer(ClosedLoopHardwareTrainer):
 
     def learn(self):
         try:
-            pbar = tqdm(range(self.num_epochs), desc="Training (offline)")
+            pbar = tqdm(range(self.start_epoch, self.num_epochs), desc="Training (offline)")
             for epoch in pbar:
                 self.curr_epoch = epoch
                 model_loss = self.train(epoch)
                 pbar.set_postfix({'Model Loss': f"{model_loss:.4f}"})
                 self.plotter.save(self.config['run_path'])
+                self._end_epoch(epoch)
         except KeyboardInterrupt:
+            self.interrupted = True
             print('Manual interrupt occured, ending training')
+
+    def _checkpoint_extra(self):
+        return {}   # the replay buffer is rebuilt from the library at startup
+
+    def _restore_extra(self, state):
+        pass

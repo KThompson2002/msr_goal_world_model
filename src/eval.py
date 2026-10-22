@@ -113,6 +113,18 @@ class Plotter():
     def close(self):
         plt.close(self.fig)
 
+    def state_dict(self):
+        """Logged history, for a training checkpoint."""
+        return {'num_steps': self.num_steps, 'plot_history': self.plot_history,
+                'twentyfifth': self.twentyfifth, 'seventyfifth': self.seventyfifth}
+
+    def load_state_dict(self, state):
+        """Continue the history saved by :meth:`state_dict`."""
+        self.num_steps = state['num_steps']
+        self.plot_history = state['plot_history']
+        self.twentyfifth = state['twentyfifth']
+        self.seventyfifth = state['seventyfifth']
+
 
 class Evaluator():
     """Evaluator that renders closed-loop planner rollouts as videos."""
