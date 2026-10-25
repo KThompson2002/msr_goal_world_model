@@ -448,17 +448,12 @@ class Evaluator():
         """
         if not cem_costs:
             return
-        data = torch.stack(cem_costs, dim=0).float()      # [steps, samples]
-        if goal:
-            data = -data
-        med = torch.median(data, dim=1).values
-        q25 = torch.quantile(data, 0.25, dim=1)
-        q75 = torch.quantile(data, 0.75, dim=1)
+        med, q25, q75 = self._objective_stats(cem_costs, goal)
         steps = list(range(len(med)))
 
         fig, ax = plt.subplots(figsize=(8, 4))
-        ax.plot(steps, med.cpu().numpy(), label='median objective', color='darkorchid')
-        ax.fill_between(steps, q25.cpu().numpy(), q75.cpu().numpy(), color='darkorchid', alpha=0.1)
+        ax.plot(steps, med, label='median objective', color='darkorchid')
+        ax.fill_between(steps, q25, q75, color='darkorchid', alpha=0.1)
         ax.set_xlabel('Rollout step')
         ax.set_ylabel('Goal KL (mean over horizon)' if goal else 'Planner objective')
         ax.set_title('Goal-matching objective over rollout' if goal else 'Planner objective over rollout')
@@ -477,6 +472,18 @@ class Evaluator():
             print('Exception occurred, saved planner objective plot to current directory')
             fig.savefig(fig_name)
         plt.close(fig)
+
+    @staticmethod
+    def _objective_stats(cem_costs, goal=False):
+        """Median and 25/75 quantiles of the CEM costs per rollout step, as numpy
+        arrays; negated for a goal policy so they read as goal KL."""
+        data = torch.stack(cem_costs, dim=0).float()      # [steps, samples]
+        if goal:
+            data = -data
+        med = torch.median(data, dim=1).values
+        q25 = torch.quantile(data, 0.25, dim=1)
+        q75 = torch.quantile(data, 0.75, dim=1)
+        return med.cpu().numpy(), q25.cpu().numpy(), q75.cpu().numpy()
 
     @staticmethod
     def _save_animation(ani, writer, run_path, vid_name):
@@ -512,35 +519,63 @@ class Evaluator():
         pred_len = data['pred_len']
         closed_loop_policy = data['closed_loop_policy']
 
+        cem_costs = data['cem_costs']
+
+        # Objective is negated to read as goal KL when running a goal policy. The
+        # goal + exploration splits score a standardized mix instead, plotted as is.
+        obj_fun = getattr(trainer, 'obj_fun', None)
+        goal_active = (obj_fun == 'goal'
+                       or (getattr(trainer, 'goal_image', None) is not None
+                           and obj_fun not in getattr(trainer, 'MIXED_OBJECTIVES', {})))
+
+        # Two image rows (pred / true), plus a live objective row when the planner is CEM
         cols = pred_len + 1
-        fig, ax = plt.subplots(2, cols, figsize=(3 * cols, 8))
-        ax = np.atleast_2d(ax)
+        show_obj = len(cem_costs) > 0
+        fig = plt.figure(figsize=(3 * cols, 11 if show_obj else 8))
+        gs = fig.add_gridspec(3 if show_obj else 2, cols,
+                              height_ratios=[1, 1, 0.8] if show_obj else [1, 1])
+        ax = np.array([[fig.add_subplot(gs[r, c]) for c in range(cols)] for r in range(2)])
         ax[0, 0].set_title(f"Pred t=0; {plan_obj_vals[0]:.2f}")
         ax[1, 0].set_title(f"True t=0; {env_rew[0]:.2f}")
         for j in range(1, cols):
             ax[0, j].set_title(f"Pred t={j}")
             ax[1, j].set_title(f"True t={j}")
 
+        blank = np.zeros_like(true_frames[0].permute(1, 2, 0))
         ims = []
         for j in range(cols):
-            ims.append(ax[0, j].imshow(np.zeros_like(true_frames[0].permute(1, 2, 0))))
-            ims.append(ax[1, j].imshow(np.zeros_like(true_frames[0].permute(1, 2, 0))))
+            ims.append(ax[0, j].imshow(blank))
+            ims.append(ax[1, j].imshow(blank))
         for a in ax.flatten():
             a.axis('off')
 
-        # When running a goal policy, sub out the last prediction tile (Pred t=pred_len)
+        # When running a goal policy, sub out the last ground-truth tile (True t=pred_len)
         # for the (vertically flipped) goal image as a static reference.
         goal_image = getattr(trainer, 'goal_image', None)
         goal_col = pred_len if goal_image is not None else None
         if goal_col is not None:
             goal_disp = goal_image[:3].permute(1, 2, 0).detach().cpu().numpy()
-            ax[0, goal_col].set_title("Goal")
-            ims[2 * goal_col].set_data(goal_disp)
+            ax[1, goal_col].set_title("Goal")
+            ims[2 * goal_col + 1].set_data(goal_disp)
+
+        if show_obj:
+            med, q25, q75 = self._objective_stats(cem_costs, goal_active)
+            obj_ax = fig.add_subplot(gs[2, :])
+            obj_ax.set_xlim(0, max(len(med) - 1, 1))
+            lo, hi = float(q25.min()), float(q75.max())
+            pad = 0.05 * (hi - lo) if hi > lo else 1.0
+            obj_ax.set_ylim(lo - pad, hi + pad)
+            obj_ax.set_xlabel('Rollout step')
+            obj_ax.set_ylabel('Goal KL' if goal_active else 'Planner objective')
+            obj_ax.grid(True)
+            obj_line, = obj_ax.plot([], [], color='darkorchid', label='median objective')
+            obj_dot, = obj_ax.plot([], [], 'o', color='darkorchid')
+            obj_ax.legend(loc='upper right')
+            obj_band = [None]   # fill_between can't be updated in place; redrawn each frame
+        plt.tight_layout()
 
         def update(frame_idx):
-            # TODO: Plot KLD value / interaction count
             true_curr = true_frames[frame_idx].squeeze(0)
-            true_next = true_frames[frame_idx + 1].squeeze(0) if frame_idx + 1 < len(true_frames) else true_curr
             recon = recon_frames[frame_idx].squeeze(0)
 
             ax[0, 0].set_title(f"Pred t=0; {plan_obj_vals[frame_idx]:.2f}")
@@ -549,13 +584,26 @@ class Evaluator():
             ims[1].set_data(true_curr[:3].permute(1, 2, 0).detach().cpu().numpy())
 
             for j in range(1, cols):
-                if j == goal_col:
-                    continue  # static goal reference; leave the tile untouched
                 pred_frame = pred_sequences[frame_idx][j-1].squeeze(0)
                 ims[2 * j].set_data(pred_frame.permute(1, 2, 0).detach().cpu().numpy())
-                if j == 1:
-                    true_frame = true_next
+                if j == goal_col:
+                    continue  # static goal reference; leave the tile untouched
+                # Future ground truth (full-res, pre-encoder); blank past the end of the rollout
+                if frame_idx + j < len(true_frames):
+                    true_frame = true_frames[frame_idx + j].squeeze(0)
                     ims[2 * j + 1].set_data(true_frame[:3].permute(1, 2, 0).detach().cpu().numpy())
+                else:
+                    ims[2 * j + 1].set_data(blank)
+
+            if show_obj:
+                steps = np.arange(frame_idx + 1)
+                obj_line.set_data(steps, med[:frame_idx + 1])
+                obj_dot.set_data([frame_idx], [med[frame_idx]])
+                if obj_band[0] is not None:
+                    obj_band[0].remove()
+                obj_band[0] = obj_ax.fill_between(steps, q25[:frame_idx + 1], q75[:frame_idx + 1],
+                                                  color='darkorchid', alpha=0.1)
+                obj_ax.set_title(f"{'Goal KL' if goal_active else 'Objective'}: {med[frame_idx]:.2f}")
 
         ani = FuncAnimation(fig, update, frames=len(true_frames), interval=5.)
         writer = FFMpegWriter(fps=20)
@@ -563,11 +611,8 @@ class Evaluator():
         self._save_animation(ani, writer, run_path, vid_name)
         plt.close(fig)
 
-        # Graph the planner objective over the rollout (median + 25/75 band),
-        # negated to read as goal KL when running a goal policy.
-        goal_active = (getattr(trainer, 'obj_fun', None) == 'goal'
-                       or getattr(trainer, 'goal_image', None) is not None)
-        self.plot_planner_objective(data['cem_costs'], run_path,
+        # Graph the planner objective over the rollout (median + 25/75 band)
+        self.plot_planner_objective(cem_costs, run_path,
                                     epoch=trainer.curr_epoch, goal=goal_active)
         return data['saved_state']
 

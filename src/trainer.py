@@ -625,6 +625,16 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
             - 1
         ).sum(dim=-1)
 
+    # Goal + exploration splits: objective -> its exploration term (scored by
+    # goal_weight * z(-goal KL) + (1 - goal_weight) * z(exploration))
+    MIXED_OBJECTIVES = {'goal_pixel': 'pixel', 'goal_informative': 'informative'}
+
+    @staticmethod
+    def _zscore(x, eps=1e-6):
+        """Standardize across the CEM candidates (CEM only uses their ranking)."""
+        x = x.float()
+        return (x - x.mean()) / (x.std() + eps)
+
     def rollout_info_gain_decoded_batch(self, window, action_samples, t0_dist, cond_window=None):
         """Evaluate the per-trajectory information-gain objective under each
         candidate action sequence in ``action_samples``.
@@ -643,7 +653,13 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
           objective J_P, KL between the posterior on the next *decoded*
           observation and the predictive prior:
           ``KL( q(z_{t+1} | o_hat_{t+1})  ||  p(z_{t+1} | g(h_t, z_t, u_t)) )``.
+        - ``'goal'`` -- minus the KL from the decoded posterior to the goal's.
+        - ``'goal_pixel'`` / ``'goal_informative'`` -- both terms from the same
+          rollout, each standardized across the candidates (so ``goal_weight``
+          is its share of the ranking at any state):
+          ``goal_weight * z(-goal KL) + (1 - goal_weight) * z(pixel | informative)``.
         """
+        explore = self.MIXED_OBJECTIVES.get(self.obj_fun)   # None unless mixed
         with torch.no_grad(), torch.cuda.amp.autocast():
             # TODO: Compare how learning architecture has changed, since mcar performace has decreased.
             B, T, A = action_samples.shape
@@ -653,6 +669,7 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
                 mu_q, log_var_q, zs = t0_dist
             c_t = cond_window[:, -1] if self.model.cond_size else None
             total_kl = torch.zeros(B, device=self.device)
+            total_goal = torch.zeros(B, device=self.device)   # mixed objectives' goal KL
 
             h = torch.zeros(self.model.num_layers, B, self.model.deterministic_size, device=self.device)
             z = zs[:, -1] # take last timestep
@@ -710,19 +727,25 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
                     log_var_post = log_var_post[:, -1]
 
                     # expected information gain - KL(q || p)
-                    if self.obj_fun == 'pixel':
+                    term = explore or self.obj_fun
+                    if term == 'pixel':
                         total_kl += self._kl_diag_gaussian(mu_post, log_var_post, mu_q, log_var_q) # .mean(dim=-1)
-                    elif self.obj_fun == 'informative':
+                    elif term == 'informative':
                         total_kl += self._kl_diag_gaussian(mu_post, log_var_post, mu_p, log_var_p) # .mean(dim=-1)
-                    elif self.obj_fun == 'goal':
+                    elif term == 'goal':
                         total_kl += self._kl_diag_gaussian(mu_post, log_var_post, self.mu_goal.expand_as(mu_post), self.log_var_goal.expand_as(log_var_post))
                         # print(f"total_Kl is: {total_kl}")
                     else:
                         raise NotImplementedError(f"Objective function {self.obj_fun} not supported!")
+                    if explore:
+                        total_goal += self._kl_diag_gaussian(mu_post, log_var_post, self.mu_goal.expand_as(mu_post), self.log_var_goal.expand_as(log_var_post))
                     # Goal term: KL(re-encoded post || goal). post is the freshest belief in this branch.
                     log_var_q = log_var_post
 
             info = total_kl / T  # Average info gain per step (per-candidate, shape [B])
+            if explore:
+                w = self.goal_weight
+                return w * self._zscore(-total_goal / T) + (1 - w) * self._zscore(info)
             if self.obj_fun == 'goal':
                 # print(f"Info is: {info}")
                 return -info
@@ -948,14 +971,22 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
 
         self.eval_num_rollout_steps = config['closed_loop'].get('eval_num_rollout_steps', self.num_rollout_steps)
         # CEM objective (closed_loop.policy is 'hardware' here, so it has its own key);
-        # 'goal' plans toward closed_loop.goal_path (see src/make_goal.py)
+        # 'goal' plans toward closed_loop.goal_path (see src/make_goal.py); the mixed
+        # ones split the ranking between the goal and an exploration term by goal_weight
         self.obj_fun = self.closed_cfg.get('objective', 'pixel')
-        if self.obj_fun not in ('pixel', 'informative', 'maxdyn', 'goal'):
-            raise ValueError(f"closed_loop.objective must be pixel | informative | maxdyn | goal, "
-                             f"got '{self.obj_fun}'")
+        objectives = ('pixel', 'informative', 'maxdyn', 'goal', *self.MIXED_OBJECTIVES)
+        if self.obj_fun not in objectives:
+            raise ValueError(f"closed_loop.objective must be {' | '.join(objectives)}, got '{self.obj_fun}'")
+        self.goal_weight = None
+        if self.obj_fun in self.MIXED_OBJECTIVES:
+            self.goal_weight = self.closed_cfg.get('goal_weight')
+            if self.goal_weight is None or not 0.0 <= float(self.goal_weight) <= 1.0:
+                raise ValueError(f"closed_loop.objective '{self.obj_fun}' needs closed_loop.goal_weight "
+                                 f"in [0, 1], got {self.goal_weight!r}")
+            self.goal_weight = float(self.goal_weight)
         self.goal_image = None
         self.goal_ee_pos = None
-        if self.obj_fun == 'goal':
+        if self.obj_fun == 'goal' or self.obj_fun in self.MIXED_OBJECTIVES:
             self._load_goal(self.closed_cfg.get('goal_path'))
 
         # Pre-populate replay buffer with hardware dataset
@@ -1024,7 +1055,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         goal's own EE position.
         """
         if not goal_path:
-            raise ValueError("closed_loop.objective 'goal' needs closed_loop.goal_path")
+            raise ValueError(f"closed_loop.objective '{self.obj_fun}' needs closed_loop.goal_path")
         goal_file = Path(goal_path)
         if not goal_file.is_absolute():
             goal_file = PROJECT_ROOT / goal_file
@@ -1047,12 +1078,12 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
             raise ValueError(f'goal preprocesses to {tuple(g.shape[1:])}, model expects {tuple(self.in_image_shape[1:])}')
         self.goal_image = g                                                     # for the eval video
         self._goal_x = g[None, None].to(self.device)                            # [1, 1, 3, h, w]
-        c_goal = None
+        self._goal_c = None
         if self.model.cond_size:
             # The goal's own measured position: (image, position) as captured together
-            c_goal = torch.as_tensor(self.goal_ee_pos[self.cond_fields], dtype=torch.float32,
-                                     device=self.device)[None]                  # [1, cond]
-        self._encode_goal(c_goal)
+            self._goal_c = torch.as_tensor(self.goal_ee_pos[self.cond_fields], dtype=torch.float32,
+                                           device=self.device)[None]            # [1, cond]
+        self._encode_goal(self._goal_c)
         pos = '' if self.goal_ee_pos is None else f", EE [{', '.join(f'{v:.3f}' for v in self.goal_ee_pos)}]"
         print(f"[goal] loaded {goal_file.name}{pos}")
 
@@ -1063,6 +1094,12 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                 self._goal_x, cond=None if c_t is None else c_t[:, None])
         self.mu_goal = mu_g[:, -1]
         self.log_var_goal = log_var_g[:, -1]
+
+    def _select_information_action(self, frame_buffer, mu=None, sigma=None, cond_buffer=None):
+        if self.goal_image is not None:
+            # The encoder changes every epoch in training; keep the goal latent in step with it
+            self._encode_goal(self._goal_c)
+        return super()._select_information_action(frame_buffer, mu=mu, sigma=sigma, cond_buffer=cond_buffer)
 
     def _ros_ok(self):
         """False once ROS has shut down; always True when the env doesn't use ROS here."""
