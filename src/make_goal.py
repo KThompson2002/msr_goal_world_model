@@ -97,7 +97,9 @@ def from_live(config_name, local, home):
 
 def main():
     parser = argparse.ArgumentParser(description='Save a goal image + EE position for the goal objective')
-    parser.add_argument('--name', required=True, help='Goal name; saved as data/goals/<name>.npz.')
+    parser.add_argument('--name', required=True,
+                        help='Goal name; saved as data/goals/<name>.npz. For a goal sequence use '
+                             '<sequence>/<NN_name> (e.g. cup_task/01_grasp): visited in filename order.')
     parser.add_argument('--library', help='Take the goal from this library under data/hardware/.')
     parser.add_argument('--episode', type=int, default=-1, help='Library episode index (default: last).')
     parser.add_argument('--step', type=int, default=-1, help='Frame within the episode (default: last).')
@@ -126,7 +128,7 @@ def main():
         raise RuntimeError('EE position is all zeros (TF lookup failed); not saving this goal')
     meta['created'] = datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
 
-    GOAL_PATH.mkdir(parents=True, exist_ok=True)
+    out.parent.mkdir(parents=True, exist_ok=True)   # --name <sequence>/<NN_name> makes a goal sequence directory
     np.savez_compressed(out, image=np.asarray(image, dtype=np.uint8), ee_pos=ee_pos,
                         meta=np.array(json.dumps(meta)))
     cv2.imwrite(str(out.with_suffix('.png')), cv2.cvtColor(image, cv2.COLOR_RGB2BGR))

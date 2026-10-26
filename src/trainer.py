@@ -988,6 +988,8 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
             self.goal_weight = float(self.goal_weight)
         self.goal_image = None
         self.goal_ee_pos = None
+        self.goal_sequence = []   # goal_path's goal(s), in order (_load_goal)
+        self.goal_log = []
         if self.obj_fun == 'goal' or self.obj_fun in self.MIXED_OBJECTIVES:
             self._load_goal(self.closed_cfg.get('goal_path'))
 
@@ -1048,13 +1050,23 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
 
             print(f"Replay buffer initialized with {self.replay_buffer.size} samples")
 
+    GOAL_SUFFIXES = ('.npz', '.png', '.jpg', '.jpeg')
+    PLANE_FIELDS = {'yz': [1, 2], 'xy': [0, 1]}   # EE [x, y, z] indices the arm moves in
+
     def _load_goal(self, goal_path):
         """
-        Load a goal made by ``src/make_goal.py`` (``data/goals/<name>.npz``: native
-        image + measured EE position), or a plain image file for an unconditional
-        model. The image goes through the same ``preprocess`` as the library
-        frames. It is encoded once here; a conditional model encodes it with the
-        goal's own EE position.
+        Load the goal(s) at ``closed_loop.goal_path``: one goal made by
+        ``src/make_goal.py`` (``data/goals/<name>.npz``: native image + measured
+        EE position) or a plain image file (unconditional model only), or a
+        directory of them, visited in filename order (name them 01_..., 02_...).
+        Each image goes through the same ``preprocess`` as the library frames; a
+        conditional model encodes it with the goal's own EE position.
+
+        With a sequence the planner targets one goal at a time and moves to the
+        next once the robot has been within ``goal_reached_threshold`` of it
+        for ``goal_reached_steps`` frames in a row (see :meth:`_goal_progress`),
+        measured by ``goal_reached_by``: ``ee`` (in-plane EE distance, m) or
+        ``kl`` (KL from the current frame's posterior to the goal's).
         """
         if not goal_path:
             raise ValueError(f"closed_loop.objective '{self.obj_fun}' needs closed_loop.goal_path")
@@ -1062,32 +1074,125 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         if not goal_file.is_absolute():
             goal_file = PROJECT_ROOT / goal_file
         if not goal_file.exists() and goal_file.suffix == '':
-            goal_file = DATA_PATH / 'goals' / f'{goal_path}.npz'   # bare goal name
+            named = DATA_PATH / 'goals' / goal_path   # bare name: a goal directory, or <name>.npz
+            goal_file = named if named.is_dir() else named.with_name(f'{named.name}.npz')
         if not goal_file.exists():
             raise FileNotFoundError(f"goal_path not found: {goal_file}")
+        if goal_file.is_file():
+            files = [goal_file]
+        else:
+            files = sorted(f for f in goal_file.iterdir() if f.suffix.lower() in self.GOAL_SUFFIXES)
+            if any(f.suffix == '.npz' for f in files):
+                files = [f for f in files if f.suffix == '.npz']   # skip make_goal's .png previews
+        if not files:
+            raise FileNotFoundError(f'no goals ({" | ".join(self.GOAL_SUFFIXES)}) in {goal_file}')
+        self.goal_sequence = [self._read_goal(f) for f in files]
 
+        # When a goal counts as reached (only used with more than one goal)
+        self.goal_reached_by = self.closed_cfg.get('goal_reached_by', 'ee')
+        self.goal_reached_threshold = self.closed_cfg.get('goal_reached_threshold')
+        self.goal_reached_steps = int(self.closed_cfg.get('goal_reached_steps', 2))
+        if len(self.goal_sequence) > 1:
+            if self.goal_reached_by not in ('ee', 'kl'):
+                raise ValueError(f"closed_loop.goal_reached_by must be ee | kl, got '{self.goal_reached_by}'")
+            if self.goal_reached_threshold is None:
+                raise ValueError('a goal sequence needs closed_loop.goal_reached_threshold '
+                                 '(m for goal_reached_by: ee, KL for kl)')
+            self.goal_reached_threshold = float(self.goal_reached_threshold)
+            if self.goal_reached_by == 'ee':
+                missing = [g['name'] for g in self.goal_sequence if g['ee_pos'] is None]
+                if missing:
+                    raise ValueError(f'goal_reached_by: ee needs .npz goals with their EE position; no position in {missing}')
+                plane = (self.config.get('hardware') or {}).get('plane', 'yz')
+                self.goal_ee_fields = self.PLANE_FIELDS[plane]
+            print(f"[goal] sequence of {len(self.goal_sequence)}: {' -> '.join(g['name'] for g in self.goal_sequence)}; "
+                  f"next once within {self.goal_reached_threshold:g} "
+                  f"{'m (in-plane EE distance)' if self.goal_reached_by == 'ee' else 'KL'} "
+                  f"for {self.goal_reached_steps} frames")
+        self.goal_log = []   # per frame: (goal index, reached metric); filled by _goal_progress
+        self._set_goal(0)
+
+    def _read_goal(self, goal_file):
+        """One goal file -> ``{'name', 'image' [3, h, w], 'ee_pos' (3,) or None}``."""
+        ee_pos = None
         if goal_file.suffix == '.npz':
             with np.load(goal_file) as goal:
-                raw, self.goal_ee_pos = goal['image'], goal['ee_pos'].astype(np.float32)
+                raw, ee_pos = goal['image'], goal['ee_pos'].astype(np.float32)
         else:
             import imageio.v3 as iio
             raw = iio.imread(str(goal_file))[..., :3]   # drop alpha if present
             if self.model.cond_size:
-                raise ValueError('a conditional model needs an .npz goal with its EE position '
-                                 '(make one with src/make_goal.py)')
+                raise ValueError(f'a conditional model needs .npz goals with their EE position; {goal_file.name} '
+                                 'is an image (make goals with src/make_goal.py)')
         g = preprocess(raw, data_cfg_with_defaults(self.config.get('data')))   # [3, h, w]
         if tuple(g.shape[1:]) != tuple(self.in_image_shape[1:]):   # in_image_shape stacks the past in channels
-            raise ValueError(f'goal preprocesses to {tuple(g.shape[1:])}, model expects {tuple(self.in_image_shape[1:])}')
-        self.goal_image = g                                                     # for the eval video
-        self._goal_x = g[None, None].to(self.device)                            # [1, 1, 3, h, w]
+            raise ValueError(f'goal {goal_file.name} preprocesses to {tuple(g.shape[1:])}, '
+                             f'model expects {tuple(self.in_image_shape[1:])}')
+        pos = '' if ee_pos is None else f", EE [{', '.join(f'{v:.3f}' for v in ee_pos)}]"
+        print(f"[goal] loaded {goal_file.name}{pos}")
+        return {'name': goal_file.stem, 'image': g, 'ee_pos': ee_pos}
+
+    def _set_goal(self, i):
+        """Make goal ``i`` of the sequence the planner's target."""
+        goal = self.goal_sequence[i]
+        self.goal_idx = i
+        self._goal_hits = 0                                                     # consecutive frames within the threshold
+        self.goal_image = goal['image']                                         # for the eval video
+        self.goal_ee_pos = goal['ee_pos']
+        self._goal_x = goal['image'][None, None].to(self.device)                # [1, 1, 3, h, w]
         self._goal_c = None
         if self.model.cond_size:
             # The goal's own measured position: (image, position) as captured together
             self._goal_c = torch.as_tensor(self.goal_ee_pos[self.cond_fields], dtype=torch.float32,
                                            device=self.device)[None]            # [1, cond]
         self._encode_goal(self._goal_c)
-        pos = '' if self.goal_ee_pos is None else f", EE [{', '.join(f'{v:.3f}' for v in self.goal_ee_pos)}]"
-        print(f"[goal] loaded {goal_file.name}{pos}")
+
+    def reset_goal_sequence(self):
+        """Start a rollout at the first goal."""
+        if self.goal_image is not None:
+            self._set_goal(0)
+            self.goal_log = []
+
+    def _goal_progress(self, frame, obs):
+        """
+        After each captured frame: how close the robot is to the current goal,
+        and move on to the next goal once it has stayed within the threshold for
+        ``goal_reached_steps`` frames. ``frame`` ``[3, h, w]`` is the processed
+        frame just captured, ``obs`` the EE position where it was taken. Logs
+        ``(goal index, metric)`` to ``goal_log`` (metric NaN for a single goal
+        or a failed EE read).
+        """
+        if self.goal_image is None:
+            return
+        n = len(self.goal_sequence)
+        obs = np.asarray(obs, dtype=np.float32)
+        metric = float('nan')
+        if n > 1 and (obs != 0).any():   # all zeros: failed TF read
+            if self.goal_reached_by == 'ee':
+                f = self.goal_ee_fields
+                metric = float(np.linalg.norm(obs[f] - self.goal_ee_pos[f]))
+            else:
+                c = None
+                if self.model.cond_size:
+                    c = torch.as_tensor(obs[self.cond_fields], device=self.device)[None, None]
+                with torch.no_grad():
+                    mu, log_var, _ = self.model.encode_posterior(frame[None, None].to(self.device), cond=c)
+                    metric = self._kl_diag_gaussian(mu[:, -1].float(), log_var[:, -1].float(),
+                                                    self.mu_goal.float(), self.log_var_goal.float()).item()
+        self.goal_log.append((self.goal_idx, metric))
+        if n == 1 or not metric <= self.goal_reached_threshold:   # NaN never counts
+            self._goal_hits = 0
+            return
+        self._goal_hits += 1
+        if self._goal_hits < self.goal_reached_steps:
+            return
+        name = self.goal_sequence[self.goal_idx]['name']
+        if self.goal_idx + 1 < n:
+            print(f"[goal] reached {self.goal_idx + 1}/{n} '{name}' ({metric:.3g}); "
+                  f"next: '{self.goal_sequence[self.goal_idx + 1]['name']}'")
+            self._set_goal(self.goal_idx + 1)
+        elif self._goal_hits == self.goal_reached_steps:
+            print(f"[goal] reached the last goal {n}/{n} '{name}' ({metric:.3g}); holding it")
 
     def _encode_goal(self, c_t):
         """Goal posterior ``(mu_goal, log_var_goal)`` ``[1, Z]``, with condition ``c_t`` ``[1, cond]``."""
@@ -1193,6 +1298,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         teleop = mode == 'teleop'
         if teleop:
             self._start_teleop(epoch)
+        self.reset_goal_sequence()   # each rollout starts from home at the first goal
 
         self._init_cem_mu_sig()
         mu = self.init_control.clone()
@@ -1281,6 +1387,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
             if self.cond_fields:
                 # obs: EE position read as this action starts, i.e. where img was taken
                 cond_buffer.append(torch.as_tensor(np.asarray(obs)[self.cond_fields], dtype=torch.float32))
+            self._goal_progress(frame_buffer[-1], obs)   # goal sequence: move on once this goal is reached
 
             # Add sample to replay buffer
             cond_add = None

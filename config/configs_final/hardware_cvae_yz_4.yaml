@@ -68,8 +68,6 @@ train:
   train_ratio: 0.9           # Only used without a data: block (data.test_fraction replaces it)
   # load_path: runs/hardware/hardware_cvae_2
   eval_only: False
-  checkpoint_freq: 5         # write run_path/checkpoint.pt every N epochs (0: only on exit); needs save: True
-  resume: False              # True + load_path: <this run's directory> continues it from checkpoint.pt
 closed_loop:
   closed_loop: True
   policy: hardware  # hardware trainer's gradient step on recorded data; no robot
@@ -109,7 +107,7 @@ hardware:
   gripper: True              # adds the gripper action component (needs trans.control_size: 3)
   gripper_dwell: 1.0         # s; gripper flips sooner than this after the last one are ignored
   gripper_settle: 1.0        # s; reset waits this long after reopening the gripper
-  gripper_deadband: 0.5      # |g| <= 0.5 * max_speed keeps the gripper as it is (the planner must commit to flip it)
+  gripper_deadband: 0.0     # |g| <= 0.5 * max_speed keeps the gripper as it is (the planner must commit to flip it)
   # Keyboard teleop, run remapped: keyboard_teleop --ros-args -r /velocity_pub/vel_command:=/teleop/vel_command
   # teleop_topic: /teleop/vel_command
   # teleop_hold: 0.25          # s a teleop key command stays in effect (matches the ee_velocity watchdog)

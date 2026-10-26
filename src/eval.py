@@ -337,6 +337,8 @@ class Evaluator():
         trainer._init_cem_mu_sig()
         mu = trainer.init_control.clone()
         sigma = trainer.sigma.clone()
+        trainer.reset_goal_sequence()
+        goal_idx = []   # goal targeted at each step (a goal sequence moves through several)
 
         saved_state = torch.zeros((max_steps, 3 + trainer.action_dim + 1), device='cpu')
         true_frames, recon_frames, pred_sequences = [], [], []
@@ -381,6 +383,9 @@ class Evaluator():
                     if not (c_k != 0).any():
                         print(f"All-zero EE position at step {step_idx} (failed TF read?); conditioning on it anyway")
                     cond_buffer.append(c_k)
+                # The goal this step planned toward, then check whether frame k reached it
+                goal_idx.append(getattr(trainer, 'goal_idx', 0))
+                trainer._goal_progress(frame_buffer[-1], obs)
 
                 best = costs.max().item()   # CEM keeps the highest-cost samples as elites
                 plan_obj_vals.append(best)
@@ -440,6 +445,8 @@ class Evaluator():
             'obj_terms': obj_terms,
             'env_rew': env_rew,
             'saved_state': saved_state,
+            'goal_idx': goal_idx,
+            'goal_log': list(trainer.goal_log),
             'closed_loop_policy': 'hardware',
             'pred_len': pred_len,
         }
@@ -590,12 +597,21 @@ class Evaluator():
 
         # When running a goal policy, sub out the last ground-truth tile (True t=pred_len)
         # for the (vertically flipped) goal image as a static reference.
+        # A goal sequence shows the goal each step was planning toward.
         goal_image = getattr(trainer, 'goal_image', None)
         goal_col = pred_len if goal_image is not None else None
+        goal_seq = getattr(trainer, 'goal_sequence', None) or []
+        step_goal = data.get('goal_idx') or []
+
+        def show_goal(frame_idx):
+            i = step_goal[frame_idx] if frame_idx < len(step_goal) else None
+            img = goal_seq[i]['image'] if i is not None else goal_image
+            ims[2 * goal_col + 1].set_data(img[:3].permute(1, 2, 0).detach().cpu().numpy())
+            ax[1, goal_col].set_title(f"Goal {i + 1}/{len(goal_seq)}" if len(goal_seq) > 1 and i is not None
+                                      else "Goal")
+
         if goal_col is not None:
-            goal_disp = goal_image[:3].permute(1, 2, 0).detach().cpu().numpy()
-            ax[1, goal_col].set_title("Goal")
-            ims[2 * goal_col + 1].set_data(goal_disp)
+            show_goal(0)
 
         # One live plot per objective: median over the CEM samples with their 25-75% band
         obj_plots = []
@@ -633,7 +649,8 @@ class Evaluator():
                 pred_frame = pred_sequences[frame_idx][j-1].squeeze(0)
                 ims[2 * j].set_data(pred_frame.permute(1, 2, 0).detach().cpu().numpy())
                 if j == goal_col:
-                    continue  # static goal reference; leave the tile untouched
+                    show_goal(frame_idx)   # the goal reference in place of the last ground-truth tile
+                    continue
                 # Future ground truth (full-res, pre-encoder); blank past the end of the rollout
                 if frame_idx + j < len(true_frames):
                     true_frame = true_frames[frame_idx + j].squeeze(0)
@@ -661,6 +678,15 @@ class Evaluator():
         prefix = 'goal_objective' if [s[0] for s in series] == ['Goal KL'] else 'planner_objective'
         self.plot_planner_objective(series, run_path, epoch=trainer.curr_epoch,
                                     prefix=prefix, title=title)
+        if len(getattr(trainer, 'goal_sequence', None) or []) > 1 and data.get('goal_log'):
+            # Goal sequence: which goal each frame targeted and its reached metric
+            idx, metric = zip(*data['goal_log'])
+            path = run_path / f'goal_progress_{trainer.curr_epoch}.pt'
+            torch.save({'goal_idx': torch.tensor(idx), 'metric': torch.tensor(metric),
+                        'names': [g['name'] for g in trainer.goal_sequence],
+                        'reached_by': trainer.goal_reached_by,
+                        'threshold': trainer.goal_reached_threshold}, path)
+            print(f"Saved goal progress to {path} (got as far as goal {max(idx) + 1} of {len(trainer.goal_sequence)})")
         return data['saved_state']
 
     # ------------------------------------------------------------------
