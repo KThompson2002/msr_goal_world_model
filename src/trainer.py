@@ -744,6 +744,8 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
 
             info = total_kl / T  # Average info gain per step (per-candidate, shape [B])
             if explore:
+                # Raw per-candidate terms for the eval plots; the standardized mix only ranks
+                self.last_obj_terms = {'goal': total_goal / T, explore: info}
                 w = self.goal_weight
                 return w * self._zscore(-total_goal / T) + (1 - w) * self._zscore(info)
             if self.obj_fun == 'goal':

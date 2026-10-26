@@ -44,14 +44,14 @@ trans:
   control_size: 3
 data:                               # the checkpoint's training library (loaded at startup, not trained on)
   libraries:
-    - name: stretch_yz_3hz_v2
+    - name: stretch_yz_3hz_v6
   image_size: 64
   crop: null
   interpolation: linear             # goal and live frames go through the same 64x64 linear resize
   frame_skip: 1
   test_fraction: 0.0
 train:
-  dataset: hardware_stretch_yz_3hz_v2
+  dataset: hardware_stretch_yz_3hz_v6
   batch_size: 128
   num_epochs: 100
   device: cuda:0
@@ -61,7 +61,7 @@ train:
   plot_freq: 10000
   train_ratio: 0.9
   eval_only: True
-  load_path: runs/hardware/hardware_cvae_2
+  load_path: runs/hardware/hardware_cvae_4
 closed_loop:
   closed_loop: True
   policy: hardware                  # routes to the hardware trainer + robot eval rollout
@@ -84,7 +84,7 @@ closed_loop:
 hardware:
   robot: stretch                    # stretch | remote
   plane: yz
-  control_period: 0.333             # = the checkpoint's training data; must exceed CEM time (~0.2-0.75 s)
+  control_period: 0.25             # = the checkpoint's training data; must exceed CEM time (~0.2-0.75 s)
   max_hold: 0.5
   max_speed: 0.05                   # = the checkpoint's training data
   publish_hz: 20.0
@@ -94,5 +94,6 @@ hardware:
   gripper: True
   gripper_dwell: 1.0
   gripper_settle: 1.0
+  gripper_deadband: 0.5             # |g| <= 0.5 * max_speed keeps the gripper as it is (the planner must commit to flip it)
   host: 127.0.0.1
   port: 6000

@@ -175,6 +175,8 @@ class Evaluator():
         pred_sequences = []
         plan_obj_vals = []
         cem_costs = []  # full [num_action_samples] cost vector per step, for the objective plot
+        obj_terms = []  # mixed objectives: raw goal / exploration terms per step
+        mixed = getattr(trainer, 'obj_fun', None) in getattr(trainer, 'MIXED_OBJECTIVES', {})
         env_rew = []
 
         # Comment out for hardware runs
@@ -206,6 +208,8 @@ class Evaluator():
                 action_seq = mu.clone()
                 plan_obj_vals.append(costs[0].clone().cpu().item())
                 cem_costs.append(costs.detach().cpu())
+                if mixed:
+                    obj_terms.append({k: v.detach().cpu() for k, v in trainer.last_obj_terms.items()})
             else:
                 act = [env.action_space.sample() for _ in range(pred_len)]
                 action_seq = torch.from_numpy(np.array(act)).to(device)
@@ -289,6 +293,7 @@ class Evaluator():
             'pred_sequences': pred_sequences,
             'plan_obj_vals': plan_obj_vals,
             'cem_costs': cem_costs,
+            'obj_terms': obj_terms,
             'env_rew': env_rew,
             'saved_state': saved_state,
             'closed_loop_policy': closed_loop_policy,
@@ -336,6 +341,8 @@ class Evaluator():
         saved_state = torch.zeros((max_steps, 3 + trainer.action_dim + 1), device='cpu')
         true_frames, recon_frames, pred_sequences = [], [], []
         plan_obj_vals, cem_costs, env_rew = [], [], []
+        obj_terms = []  # mixed objectives: raw goal / exploration terms per step
+        mixed = trainer.obj_fun in trainer.MIXED_OBJECTIVES
         last_send = None
         tick = None    # start of the current control period
         periods, cem_times = [], []
@@ -378,6 +385,8 @@ class Evaluator():
                 best = costs.max().item()   # CEM keeps the highest-cost samples as elites
                 plan_obj_vals.append(best)
                 cem_costs.append(costs.detach().cpu())
+                if mixed:
+                    obj_terms.append({k: v.detach().cpu() for k, v in trainer.last_obj_terms.items()})
                 env_rew.append(rew)
                 saved_state[step_idx] = torch.as_tensor(
                     [*np.asarray(obs)[:3], *act.cpu().numpy(), best], dtype=torch.float32)
@@ -428,40 +437,41 @@ class Evaluator():
             'pred_sequences': pred_sequences,
             'plan_obj_vals': plan_obj_vals,
             'cem_costs': cem_costs,
+            'obj_terms': obj_terms,
             'env_rew': env_rew,
             'saved_state': saved_state,
             'closed_loop_policy': 'hardware',
             'pred_len': pred_len,
         }
 
-    def plot_planner_objective(self, cem_costs, run_path, epoch=None, goal=False):
-        """Plot the per-step planner objective over a single rollout.
+    def plot_planner_objective(self, series, run_path, epoch=None, prefix='planner_objective', title=None):
+        """Plot the per-step planner objective(s) over a single rollout.
 
         Mirrors the training-time median-objective plot (``Plotter`` 'obj'
         branch): median line + 25/75 quantile band across the CEM candidate
         axis, but with the x-axis being rollout steps instead of epochs.
 
         Args:
-            cem_costs: list of ``[num_action_samples]`` cost tensors, one per step.
-            goal: if True, negate the cost (goal CEM cost is ``-info``) so the
-                curve reads as goal KL where lower = closer to the goal.
+            series: ``(label, median, q25, q75)`` per objective, from
+                :meth:`_objective_series`; one stacked subplot each.
+            title: figure title (the eval objective).
         """
-        if not cem_costs:
+        if not series:
             return
-        med, q25, q75 = self._objective_stats(cem_costs, goal)
-        steps = list(range(len(med)))
-
-        fig, ax = plt.subplots(figsize=(8, 4))
-        ax.plot(steps, med, label='median objective', color='darkorchid')
-        ax.fill_between(steps, q25, q75, color='darkorchid', alpha=0.1)
-        ax.set_xlabel('Rollout step')
-        ax.set_ylabel('Goal KL (mean over horizon)' if goal else 'Planner objective')
-        ax.set_title('Goal-matching objective over rollout' if goal else 'Planner objective over rollout')
-        ax.grid(True)
-        ax.legend()
+        fig, axs = plt.subplots(len(series), 1, figsize=(8, 4 * len(series)), squeeze=False)
+        for ax, (label, med, q25, q75) in zip(axs[:, 0], series):
+            steps = list(range(len(med)))
+            ax.plot(steps, med, label='median over samples', color='darkorchid')
+            ax.fill_between(steps, q25, q75, color='darkorchid', alpha=0.1, label='25-75% of samples')
+            ax.set_xlabel('Rollout step')
+            ax.set_ylabel(f'{label} (mean over horizon)')
+            ax.set_title(f'{label} over rollout')
+            ax.grid(True)
+            ax.legend()
+        if title:
+            fig.suptitle(title, fontweight='bold')
         plt.tight_layout()
 
-        prefix = 'goal_objective' if goal else 'planner_objective'
         fig_name = f'{prefix}_{epoch}.png' if epoch is not None else f'{prefix}.png'
         try:
             filepath = run_path / fig_name
@@ -484,6 +494,40 @@ class Evaluator():
         q25 = torch.quantile(data, 0.25, dim=1)
         q75 = torch.quantile(data, 0.75, dim=1)
         return med.cpu().numpy(), q25.cpu().numpy(), q75.cpu().numpy()
+
+    def _objective_series(self, trainer, data):
+        """``(label, median, q25, q75)`` per objective plot for a rollout.
+
+        A goal policy's cost is negated to read as goal KL (lower = closer to
+        the goal). The goal + exploration splits rank by a standardized mix,
+        which is ~0 at every step, so they plot their raw goal KL and
+        exploration terms separately instead. Empty without a CEM planner.
+        """
+        obj_fun = getattr(trainer, 'obj_fun', None)
+        if data['obj_terms']:
+            explore = trainer.MIXED_OBJECTIVES[obj_fun]
+            return [('Goal KL', *self._objective_stats([t['goal'] for t in data['obj_terms']])),
+                    (f'{explore.capitalize()} objective',
+                     *self._objective_stats([t[explore] for t in data['obj_terms']]))]
+        if not data['cem_costs']:
+            return []
+        goal = (obj_fun == 'goal'
+                or (getattr(trainer, 'goal_image', None) is not None
+                    and obj_fun not in getattr(trainer, 'MIXED_OBJECTIVES', {})))
+        return [('Goal KL' if goal else 'Planner objective',
+                 *self._objective_stats(data['cem_costs'], goal))]
+
+    @staticmethod
+    def _objective_title(trainer, data):
+        """Title block naming the eval objective (and the mix for the goal + exploration splits)."""
+        if not data['cem_costs']:
+            return f"Eval policy: {data['closed_loop_policy']} (no planner objective)"
+        obj_fun = getattr(trainer, 'obj_fun', None)
+        if data['obj_terms']:
+            w = float(trainer.goal_weight)
+            explore = trainer.MIXED_OBJECTIVES[obj_fun]
+            return f"Eval objective: {obj_fun} = {w:g}·z(−goal KL) + {1 - w:g}·z({explore})"
+        return f"Eval objective: {obj_fun}"
 
     @staticmethod
     def _save_animation(ani, writer, run_path, vid_name):
@@ -514,32 +558,24 @@ class Evaluator():
         true_frames = data['true_frames']
         recon_frames = data['recon_frames']
         pred_sequences = data['pred_sequences']
-        plan_obj_vals = data['plan_obj_vals']
-        env_rew = data['env_rew']
         pred_len = data['pred_len']
         closed_loop_policy = data['closed_loop_policy']
 
-        cem_costs = data['cem_costs']
+        series = self._objective_series(trainer, data)
+        title = self._objective_title(trainer, data)
 
-        # Objective is negated to read as goal KL when running a goal policy. The
-        # goal + exploration splits score a standardized mix instead, plotted as is.
-        obj_fun = getattr(trainer, 'obj_fun', None)
-        goal_active = (obj_fun == 'goal'
-                       or (getattr(trainer, 'goal_image', None) is not None
-                           and obj_fun not in getattr(trainer, 'MIXED_OBJECTIVES', {})))
-
-        # Two image rows (pred / true), plus a live objective row when the planner is CEM
+        # Two image rows (decoder output / encoder input), plus a live objective
+        # row (one plot per objective) when the planner is CEM
         cols = pred_len + 1
-        show_obj = len(cem_costs) > 0
-        fig = plt.figure(figsize=(3 * cols, 11 if show_obj else 8))
+        show_obj = len(series) > 0
+        fig = plt.figure(figsize=(3 * cols, 11.5 if show_obj else 8.5))
         gs = fig.add_gridspec(3 if show_obj else 2, cols,
                               height_ratios=[1, 1, 0.8] if show_obj else [1, 1])
         ax = np.array([[fig.add_subplot(gs[r, c]) for c in range(cols)] for r in range(2)])
-        ax[0, 0].set_title(f"Pred t=0; {plan_obj_vals[0]:.2f}")
-        ax[1, 0].set_title(f"True t=0; {env_rew[0]:.2f}")
-        for j in range(1, cols):
-            ax[0, j].set_title(f"Pred t={j}")
-            ax[1, j].set_title(f"True t={j}")
+        for j in range(cols):
+            ax[0, j].set_title(f"t={j}")
+            ax[1, j].set_title(f"t={j}")
+        fig.suptitle(title, fontsize=14, fontweight='bold')
 
         blank = np.zeros_like(true_frames[0].permute(1, 2, 0))
         ims = []
@@ -548,6 +584,9 @@ class Evaluator():
             ims.append(ax[1, j].imshow(blank))
         for a in ax.flatten():
             a.axis('off')
+        for r, label in enumerate(("Decoder output", "Encoder input")):
+            ax[r, 0].text(-0.1, 0.5, label, transform=ax[r, 0].transAxes, rotation=90,
+                          ha='center', va='center', fontsize=13, fontweight='bold')
 
         # When running a goal policy, sub out the last ground-truth tile (True t=pred_len)
         # for the (vertically flipped) goal image as a static reference.
@@ -558,28 +597,35 @@ class Evaluator():
             ax[1, goal_col].set_title("Goal")
             ims[2 * goal_col + 1].set_data(goal_disp)
 
+        # One live plot per objective: median over the CEM samples with their 25-75% band
+        obj_plots = []
         if show_obj:
-            med, q25, q75 = self._objective_stats(cem_costs, goal_active)
-            obj_ax = fig.add_subplot(gs[2, :])
-            obj_ax.set_xlim(0, max(len(med) - 1, 1))
-            lo, hi = float(q25.min()), float(q75.max())
-            pad = 0.05 * (hi - lo) if hi > lo else 1.0
-            obj_ax.set_ylim(lo - pad, hi + pad)
-            obj_ax.set_xlabel('Rollout step')
-            obj_ax.set_ylabel('Goal KL' if goal_active else 'Planner objective')
-            obj_ax.grid(True)
-            obj_line, = obj_ax.plot([], [], color='darkorchid', label='median objective')
-            obj_dot, = obj_ax.plot([], [], 'o', color='darkorchid')
-            obj_ax.legend(loc='upper right')
-            obj_band = [None]   # fill_between can't be updated in place; redrawn each frame
+            obj_gs = gs[2, :].subgridspec(1, len(series), wspace=0.3)
+            for k, (label, med, q25, q75) in enumerate(series):
+                obj_ax = fig.add_subplot(obj_gs[0, k])
+                obj_ax.set_xlim(0, max(len(med) - 1, 1))
+                lo, hi = float(q25.min()), float(q75.max())
+                pad = 0.05 * (hi - lo) if hi > lo else 1.0
+                obj_ax.set_ylim(lo - pad, hi + pad)
+                obj_ax.set_xlabel('Rollout step')
+                obj_ax.set_ylabel(label)
+                obj_ax.grid(True)
+                obj_line, = obj_ax.plot([], [], color='darkorchid', label='median over samples')
+                obj_dot, = obj_ax.plot([], [], 'o', color='darkorchid')
+                obj_ax.legend(loc='upper right')
+                # fill_between can't be updated in place; the band is redrawn each frame
+                obj_plots.append({'ax': obj_ax, 'line': obj_line, 'dot': obj_dot, 'band': None,
+                                  'label': label, 'med': med, 'q25': q25, 'q75': q75})
         plt.tight_layout()
 
         def update(frame_idx):
             true_curr = true_frames[frame_idx].squeeze(0)
             recon = recon_frames[frame_idx].squeeze(0)
 
-            ax[0, 0].set_title(f"Pred t=0; {plan_obj_vals[frame_idx]:.2f}")
-            ax[1, 0].set_title(f"True t=0; {env_rew[frame_idx]:.2f}")
+            for j in range(cols):
+                ax[0, j].set_title(f"t={frame_idx + j}")
+                if j != goal_col:
+                    ax[1, j].set_title(f"t={frame_idx + j}")
             ims[0].set_data(recon[:3].permute(1, 2, 0).detach().cpu().numpy())
             ims[1].set_data(true_curr[:3].permute(1, 2, 0).detach().cpu().numpy())
 
@@ -595,15 +641,15 @@ class Evaluator():
                 else:
                     ims[2 * j + 1].set_data(blank)
 
-            if show_obj:
-                steps = np.arange(frame_idx + 1)
-                obj_line.set_data(steps, med[:frame_idx + 1])
-                obj_dot.set_data([frame_idx], [med[frame_idx]])
-                if obj_band[0] is not None:
-                    obj_band[0].remove()
-                obj_band[0] = obj_ax.fill_between(steps, q25[:frame_idx + 1], q75[:frame_idx + 1],
-                                                  color='darkorchid', alpha=0.1)
-                obj_ax.set_title(f"{'Goal KL' if goal_active else 'Objective'}: {med[frame_idx]:.2f}")
+            steps = np.arange(frame_idx + 1)
+            for p in obj_plots:
+                p['line'].set_data(steps, p['med'][:frame_idx + 1])
+                p['dot'].set_data([frame_idx], [p['med'][frame_idx]])
+                if p['band'] is not None:
+                    p['band'].remove()
+                p['band'] = p['ax'].fill_between(steps, p['q25'][:frame_idx + 1], p['q75'][:frame_idx + 1],
+                                                 color='darkorchid', alpha=0.1)
+                p['ax'].set_title(f"{p['label']}: {p['med'][frame_idx]:.2f}")
 
         ani = FuncAnimation(fig, update, frames=len(true_frames), interval=5.)
         writer = FFMpegWriter(fps=20)
@@ -611,9 +657,10 @@ class Evaluator():
         self._save_animation(ani, writer, run_path, vid_name)
         plt.close(fig)
 
-        # Graph the planner objective over the rollout (median + 25/75 band)
-        self.plot_planner_objective(cem_costs, run_path,
-                                    epoch=trainer.curr_epoch, goal=goal_active)
+        # Graph the planner objective(s) over the rollout (median + 25/75 band)
+        prefix = 'goal_objective' if [s[0] for s in series] == ['Goal KL'] else 'planner_objective'
+        self.plot_planner_objective(series, run_path, epoch=trainer.curr_epoch,
+                                    prefix=prefix, title=title)
         return data['saved_state']
 
     # ------------------------------------------------------------------
