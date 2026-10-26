@@ -313,7 +313,14 @@ class Evaluator():
         that frame's position held as ``c_t``; it runs after the send, so it
         overlaps the action instead of delaying it.
 
-        ``saved_state`` rows: ``[EE x, y, z, commanded action..., best CEM cost]``.
+        With ``trainer.eval_teleop`` the keyboard teleop drives instead (no CEM).
+        Each frame k is scored by its posterior ``q_k`` (window ending at frame
+        k): pixel ``KL(q_k || q_{k-1})`` and, with a goal, ``KL(q_k || goal)``,
+        kept in ``obj_terms``. The prediction holds the latest teleop command
+        (averaged over the period that just ended) over the horizon.
+
+        ``saved_state`` rows: ``[EE x, y, z, commanded action..., best CEM cost]``
+        (teleop: the applied command, and NaN for the cost).
         """
         model = trainer.model
         device = trainer.device
@@ -334,30 +341,46 @@ class Evaluator():
         frame_buffer = [process_image(first_raw, self.dataset_name, downscale=True).permute(2, 0, 1)] * past_len
         cond_buffer = [measured(obs)] * past_len if fields else None
 
+        teleop = getattr(trainer, 'eval_teleop', False)
+        A = trainer.action_dim
         trainer._init_cem_mu_sig()
         mu = trainer.init_control.clone()
         sigma = trainer.sigma.clone()
         trainer.reset_goal_sequence()
         goal_idx = []   # goal targeted at each step (a goal sequence moves through several)
 
-        saved_state = torch.zeros((max_steps, 3 + trainer.action_dim + 1), device='cpu')
+        saved_state = torch.zeros((max_steps, 3 + A + 1), device='cpu')
         true_frames, recon_frames, pred_sequences = [], [], []
         plan_obj_vals, cem_costs, env_rew = [], [], []
-        obj_terms = []  # mixed objectives: raw goal / exploration terms per step
+        obj_terms = []  # mixed objectives: raw goal / exploration terms per step (teleop: measured KLs)
         mixed = trainer.obj_fun in trainer.MIXED_OBJECTIVES
         last_send = None
         tick = None    # start of the current control period
         periods, cem_times = [], []
 
+        def post(window, cond_window):
+            """Posterior of the window's last frame as fp32 (mu, log_var), and the sampled zs."""
+            mu_w, log_var_w, zs = model.encode_posterior(window, cond=cond_window)
+            return (mu_w[:, -1].float(), log_var_w[:, -1].float()), zs
+
+        if teleop:
+            # Pixel reference for the first frame: the primed (reset) window
+            with torch.no_grad():
+                prev_q, _ = post(torch.stack(frame_buffer[-past_len:])[None].to(device),
+                                 torch.stack(cond_buffer[-past_len:])[None].to(device) if fields else None)
+            last_row = None   # the teleop command of frame k is known at frame k+1
+            trainer._start_teleop('eval')
+
         try:
-            for step_idx in tqdm(range(max_steps), desc="Hardware planner eval"):
-                # Plan from the frames up to k-1, as in training
-                tic = time.time()
-                mu, costs, sigma = trainer._select_information_action(
-                    frame_buffer[-past_len:], mu=mu, sigma=sigma,
-                    cond_buffer=cond_buffer[-past_len:] if fields else None)
-                cem_times.append(time.time() - tic)
-                act = mu[0].clone()
+            for step_idx in tqdm(range(max_steps), desc="Hardware teleop eval" if teleop else "Hardware planner eval"):
+                if not teleop:
+                    # Plan from the frames up to k-1, as in training
+                    tic = time.time()
+                    mu, costs, sigma = trainer._select_information_action(
+                        frame_buffer[-past_len:], mu=mu, sigma=sigma,
+                        cond_buffer=cond_buffer[-past_len:] if fields else None)
+                    cem_times.append(time.time() - tic)
+                    act = mu[0].clone()
 
                 # Wait out the control period (start to start, so render/step time
                 # doesn't add to it), then capture frame k right before its action starts
@@ -365,12 +388,21 @@ class Evaluator():
                     time.sleep(max(0.0, tick + trainer.control_period - time.time()))
                 tick = time.time()
                 raw = env.render()
+                if teleop:
+                    # Command averaged over the period that just ended = frame k-1's action
+                    act = torch.as_tensor(np.asarray(env.take_applied(), dtype=np.float32), device=device)
+                    if last_row is not None:
+                        saved_state[last_row, 3:3 + A] = act.cpu()
                 if raw is None:
+                    if teleop:
+                        print(f"No image from the robot at step {step_idx}; skipping it")
+                        last_row = None
+                        continue
                     print(f"No image from the robot at step {step_idx}; stopping the arm and replanning")
-                    env.step(np.zeros(trainer.action_dim))
+                    env.step(np.zeros(A))
                     last_send = tick = None
                     continue
-                obs, rew, _, _, _ = env.step(act.cpu().numpy())
+                obs, rew, _, _, _ = env.step(None if teleop else act.cpu().numpy())   # teleop: just reads the state
                 now = time.time()
                 if last_send is not None:
                     periods.append(now - last_send)
@@ -383,26 +415,39 @@ class Evaluator():
                     if not (c_k != 0).any():
                         print(f"All-zero EE position at step {step_idx} (failed TF read?); conditioning on it anyway")
                     cond_buffer.append(c_k)
-                # The goal this step planned toward, then check whether frame k reached it
+                # The goal this step planned toward (teleop: is scored against)
                 goal_idx.append(getattr(trainer, 'goal_idx', 0))
-                trainer._goal_progress(frame_buffer[-1], obs)
 
-                best = costs.max().item()   # CEM keeps the highest-cost samples as elites
-                plan_obj_vals.append(best)
-                cem_costs.append(costs.detach().cpu())
-                if mixed:
-                    obj_terms.append({k: v.detach().cpu() for k, v in trainer.last_obj_terms.items()})
+                if teleop:
+                    best = float('nan')
+                    saved_state[step_idx] = torch.as_tensor([*np.asarray(obs)[:3], *[float('nan')] * A, best])
+                    last_row = step_idx
+                    action_seq = act.view(1, -1).repeat(pred_len, 1)   # hold the latest command
+                else:
+                    best = costs.max().item()   # CEM keeps the highest-cost samples as elites
+                    plan_obj_vals.append(best)
+                    cem_costs.append(costs.detach().cpu())
+                    if mixed:
+                        obj_terms.append({k: v.detach().cpu() for k, v in trainer.last_obj_terms.items()})
+                    saved_state[step_idx] = torch.as_tensor(
+                        [*np.asarray(obs)[:3], *act.cpu().numpy(), best], dtype=torch.float32)
+                    action_seq = mu[:-1]   # the sent action, then the rest of the shifted plan
                 env_rew.append(rew)
-                saved_state[step_idx] = torch.as_tensor(
-                    [*np.asarray(obs)[:3], *act.cpu().numpy(), best], dtype=torch.float32)
 
                 # Model prediction from frame k over the actions that follow it
-                action_seq = mu[:-1]   # the sent action, then the rest of the shifted plan
                 with torch.no_grad():
                     window = torch.stack(frame_buffer[-past_len:], dim=0).unsqueeze(0).to(device)
                     cond_window = torch.stack(cond_buffer[-past_len:], dim=0).unsqueeze(0).to(device) if fields else None
                     c_t = cond_window[:, -1] if fields else None   # held over the imagined horizon
-                    _, _, zs = model.encode_posterior(window, cond=cond_window)
+                    q, zs = post(window, cond_window)
+                    if teleop:
+                        terms = {}
+                        if trainer.goal_image is not None:
+                            terms['goal'] = trainer._kl_diag_gaussian(
+                                *q, trainer.mu_goal.float(), trainer.log_var_goal.float()).cpu()
+                        terms['pixel'] = trainer._kl_diag_gaussian(*q, *prev_q).cpu()
+                        obj_terms.append(terms)
+                        prev_q = q
                     h = torch.zeros(model.num_layers, 1, model.deterministic_size, device=device)
                     z = zs[:, -1]
                     x_recon = model.decode(z, c_t)
@@ -427,8 +472,18 @@ class Evaluator():
                 true_frames.append(process_image(raw, self.dataset_name, downscale=False).permute(2, 0, 1))
                 recon_frames.append(x_recon.detach().cpu())
                 pred_sequences.append(x_recon_next)
+                trainer._goal_progress(frame_buffer[-1], obs)   # did frame k reach its goal?
+        except KeyboardInterrupt:
+            if not teleop:
+                raise
+            print(f"Teleop rollout stopped at step {len(true_frames)}; rendering what was recorded")
         finally:
-            env.step(np.zeros(trainer.action_dim))   # stop the arm
+            if teleop:
+                if last_row is not None:
+                    saved_state[last_row, 3:3 + A] = torch.as_tensor(np.asarray(env.take_applied(), dtype=np.float32))
+                env.set_mode('policy')   # also stops the arm
+            else:
+                env.step(np.zeros(A))   # stop the arm
 
         if cem_times:
             print(f"CEM planning took {np.mean(cem_times):.3f}s per action on average")
@@ -447,7 +502,8 @@ class Evaluator():
             'saved_state': saved_state,
             'goal_idx': goal_idx,
             'goal_log': list(trainer.goal_log),
-            'closed_loop_policy': 'hardware',
+            'closed_loop_policy': 'teleop' if teleop else 'hardware',
+            'teleop': teleop,
             'pred_len': pred_len,
         }
 
@@ -511,6 +567,11 @@ class Evaluator():
         exploration terms separately instead. Empty without a CEM planner.
         """
         obj_fun = getattr(trainer, 'obj_fun', None)
+        if data.get('teleop'):
+            # One measured value per frame, so median = band
+            labels = {'goal': 'Goal KL', 'pixel': 'Pixel KL'}
+            return [(labels[k], *self._objective_stats([t[k] for t in data['obj_terms']]))
+                    for k in (data['obj_terms'][0] if data['obj_terms'] else [])]
         if data['obj_terms']:
             explore = trainer.MIXED_OBJECTIVES[obj_fun]
             return [('Goal KL', *self._objective_stats([t['goal'] for t in data['obj_terms']])),
@@ -527,6 +588,8 @@ class Evaluator():
     @staticmethod
     def _objective_title(trainer, data):
         """Title block naming the eval objective (and the mix for the goal + exploration splits)."""
+        if data.get('teleop'):
+            return "Teleop rollout: KL of each frame's posterior q_k (pixel: to q_k-1)"
         if not data['cem_costs']:
             return f"Eval policy: {data['closed_loop_policy']} (no planner objective)"
         obj_fun = getattr(trainer, 'obj_fun', None)
@@ -562,6 +625,9 @@ class Evaluator():
                 (open-loop rollout).
         """
         data = self._collect_planner_rollout(trainer, max_steps, closed_loop, env_reset_seed)
+        if not data['true_frames']:
+            print('No frames recorded; nothing to render')
+            return data['saved_state']
         true_frames = data['true_frames']
         recon_frames = data['recon_frames']
         pred_sequences = data['pred_sequences']
@@ -571,13 +637,15 @@ class Evaluator():
         series = self._objective_series(trainer, data)
         title = self._objective_title(trainer, data)
 
-        # Two image rows (decoder output / encoder input), plus a live objective
-        # row (one plot per objective) when the planner is CEM
+        # Two image rows (decoder output / encoder input), plus a bottom row with
+        # the goal (image + EE pose) and one live plot per objective
         cols = pred_len + 1
         show_obj = len(series) > 0
-        fig = plt.figure(figsize=(3 * cols, 11.5 if show_obj else 8.5))
-        gs = fig.add_gridspec(3 if show_obj else 2, cols,
-                              height_ratios=[1, 1, 0.8] if show_obj else [1, 1])
+        goal_image = getattr(trainer, 'goal_image', None)
+        bottom = show_obj or goal_image is not None
+        fig = plt.figure(figsize=(3 * cols, 11.5 if bottom else 8.5))
+        gs = fig.add_gridspec(3 if bottom else 2, cols,
+                              height_ratios=[1, 1, 0.8] if bottom else [1, 1])
         ax = np.array([[fig.add_subplot(gs[r, c]) for c in range(cols)] for r in range(2)])
         for j in range(cols):
             ax[0, j].set_title(f"t={j}")
@@ -595,28 +663,35 @@ class Evaluator():
             ax[r, 0].text(-0.1, 0.5, label, transform=ax[r, 0].transAxes, rotation=90,
                           ha='center', va='center', fontsize=13, fontweight='bold')
 
-        # When running a goal policy, sub out the last ground-truth tile (True t=pred_len)
-        # for the (vertically flipped) goal image as a static reference.
+        # Goal reference in the bottom-left corner, its EE pose underneath.
         # A goal sequence shows the goal each step was planning toward.
-        goal_image = getattr(trainer, 'goal_image', None)
-        goal_col = pred_len if goal_image is not None else None
         goal_seq = getattr(trainer, 'goal_sequence', None) or []
         step_goal = data.get('goal_idx') or []
+        if goal_image is not None:
+            goal_ax = fig.add_subplot(gs[2, 0])
+            goal_ax.axis('off')
+            goal_im = goal_ax.imshow(blank)
+            goal_pose = goal_ax.text(0.5, -0.04, '', transform=goal_ax.transAxes,
+                                     ha='center', va='top', fontsize=11)
+            goal_pose.set_in_layout(False)   # it would shrink every tile to make room
 
         def show_goal(frame_idx):
             i = step_goal[frame_idx] if frame_idx < len(step_goal) else None
-            img = goal_seq[i]['image'] if i is not None else goal_image
-            ims[2 * goal_col + 1].set_data(img[:3].permute(1, 2, 0).detach().cpu().numpy())
-            ax[1, goal_col].set_title(f"Goal {i + 1}/{len(goal_seq)}" if len(goal_seq) > 1 and i is not None
-                                      else "Goal")
+            goal = goal_seq[i] if i is not None else {'image': goal_image, 'ee_pos': getattr(trainer, 'goal_ee_pos', None)}
+            goal_im.set_data(goal['image'][:3].permute(1, 2, 0).detach().cpu().numpy())
+            goal_ax.set_title(f"Goal {i + 1}/{len(goal_seq)}" if len(goal_seq) > 1 and i is not None
+                              else "Goal")
+            ee = goal['ee_pos']
+            goal_pose.set_text('EE pose unknown' if ee is None
+                               else f"EE x {ee[0]:.3f}, y {ee[1]:.3f}, z {ee[2]:.3f} m")
 
-        if goal_col is not None:
+        if goal_image is not None:
             show_goal(0)
 
         # One live plot per objective: median over the CEM samples with their 25-75% band
         obj_plots = []
         if show_obj:
-            obj_gs = gs[2, :].subgridspec(1, len(series), wspace=0.3)
+            obj_gs = gs[2, 1 if goal_image is not None else 0:].subgridspec(1, len(series), wspace=0.3)
             for k, (label, med, q25, q75) in enumerate(series):
                 obj_ax = fig.add_subplot(obj_gs[0, k])
                 obj_ax.set_xlim(0, max(len(med) - 1, 1))
@@ -640,17 +715,15 @@ class Evaluator():
 
             for j in range(cols):
                 ax[0, j].set_title(f"t={frame_idx + j}")
-                if j != goal_col:
-                    ax[1, j].set_title(f"t={frame_idx + j}")
+                ax[1, j].set_title(f"t={frame_idx + j}")
             ims[0].set_data(recon[:3].permute(1, 2, 0).detach().cpu().numpy())
             ims[1].set_data(true_curr[:3].permute(1, 2, 0).detach().cpu().numpy())
+            if goal_image is not None:
+                show_goal(frame_idx)
 
             for j in range(1, cols):
                 pred_frame = pred_sequences[frame_idx][j-1].squeeze(0)
                 ims[2 * j].set_data(pred_frame.permute(1, 2, 0).detach().cpu().numpy())
-                if j == goal_col:
-                    show_goal(frame_idx)   # the goal reference in place of the last ground-truth tile
-                    continue
                 # Future ground truth (full-res, pre-encoder); blank past the end of the rollout
                 if frame_idx + j < len(true_frames):
                     true_frame = true_frames[frame_idx + j].squeeze(0)
@@ -675,7 +748,10 @@ class Evaluator():
         plt.close(fig)
 
         # Graph the planner objective(s) over the rollout (median + 25/75 band)
-        prefix = 'goal_objective' if [s[0] for s in series] == ['Goal KL'] else 'planner_objective'
+        if data.get('teleop'):
+            prefix = 'teleop_objective'
+        else:
+            prefix = 'goal_objective' if [s[0] for s in series] == ['Goal KL'] else 'planner_objective'
         self.plot_planner_objective(series, run_path, epoch=trainer.curr_epoch,
                                     prefix=prefix, title=title)
         if len(getattr(trainer, 'goal_sequence', None) or []) > 1 and data.get('goal_log'):

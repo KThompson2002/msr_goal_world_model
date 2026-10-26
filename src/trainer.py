@@ -990,7 +990,11 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         self.goal_ee_pos = None
         self.goal_sequence = []   # goal_path's goal(s), in order (_load_goal)
         self.goal_log = []
-        if self.obj_fun == 'goal' or self.obj_fun in self.MIXED_OBJECTIVES:
+        # closed_loop.eval_teleop: the keyboard drives the eval rollout, scored by measured
+        # pixel KL and (with a goal_path) goal KL whatever the objective
+        self.eval_teleop = bool(self.closed_cfg.get('eval_teleop', False))
+        if (self.obj_fun == 'goal' or self.obj_fun in self.MIXED_OBJECTIVES
+                or (self.eval_teleop and self.closed_cfg.get('goal_path'))):
             self._load_goal(self.closed_cfg.get('goal_path'))
 
         # Pre-populate replay buffer with hardware dataset
