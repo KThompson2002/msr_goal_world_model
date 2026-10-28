@@ -1053,6 +1053,49 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                 )
 
             print(f"Replay buffer initialized with {self.replay_buffer.size} samples")
+        self.library_in_buffer = not self._prepop_prev and self.replay_buffer.size > 0
+        self._init_demos()
+
+    def _init_demos(self):
+        """
+        ``closed_loop.demo_every``: every that many epochs (0: never), one
+        recorded demo episode's windows are added to the replay buffer, so
+        rollouts never push the last expert data out of it. Demos are the
+        training episodes of ``data.libraries`` whose source is in
+        ``closed_loop.demo_sources`` (default ``[teleop]``), cycled in order.
+        """
+        self.demo_every = int(self.closed_cfg.get('demo_every', 0))
+        self.demo_episodes = []   # per demo episode: its window indices in the training split
+        self._demo_next = 0       # position in demo_episodes of the next demo to add
+        if self.demo_every <= 0:
+            return
+        sources = self.closed_cfg.get('demo_sources', ['teleop'])
+        base = getattr(self.dataset, 'dataset', None)
+        if not hasattr(base, 'episodes'):
+            raise ValueError('closed_loop.demo_every needs a data: block (episode libraries record each source)')
+        by_episode = {}
+        for i, idx in enumerate(self.dataset.indices):
+            e = base.index[idx][0]
+            if base.episodes[e]['source'] in sources:
+                by_episode.setdefault(e, []).append(i)
+        self.demo_episodes = [by_episode[e] for e in sorted(by_episode)]
+        if not self.demo_episodes:
+            raise ValueError(f'closed_loop.demo_every is {self.demo_every} but data.libraries has no '
+                             f'training episodes with source in {sources}')
+        print(f"Demos: one of {len(self.demo_episodes)} {'/'.join(sources)} episodes "
+              f"({min(map(len, self.demo_episodes))}-{max(map(len, self.demo_episodes))} windows) "
+              f"added to the buffer every {self.demo_every} epochs")
+
+    def _add_demo(self, epoch):
+        """Add the next demo episode's windows to the replay buffer (see :meth:`_init_demos`)."""
+        windows = self.demo_episodes[self._demo_next % len(self.demo_episodes)]
+        for i in windows:
+            x, x_next, u, *c = self.dataset[i]
+            self.replay_buffer.add(img=x, action=u, reward=0.0, next_img=x_next, done=False,
+                                   cond=c[0] if c else None)
+        print(f"Epoch {epoch}: added demo {self._demo_next % len(self.demo_episodes) + 1}/"
+              f"{len(self.demo_episodes)} ({len(windows)} windows) to the replay buffer")
+        self._demo_next += 1
 
     GOAL_SUFFIXES = ('.npz', '.png', '.jpg', '.jpeg')
     PLANE_FIELDS = {'yz': [1, 2], 'xy': [0, 1]}   # EE [x, y, z] indices the arm moves in
@@ -1225,11 +1268,13 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         # The replay buffer holds the robot rollouts collected so far; the state
         # log is already on disk (run_path/state_log.pt), reloaded on resume
         return {'replay_buffer': self.replay_buffer.state_dict(),
-                'num_logged_rollouts': self.num_logged_rollouts}
+                'num_logged_rollouts': self.num_logged_rollouts,
+                'demo_next': self._demo_next}
 
     def _restore_extra(self, state):
         self.replay_buffer.load_state_dict(state['replay_buffer'])
         self.num_logged_rollouts = state['num_logged_rollouts']
+        self._demo_next = state.get('demo_next', 0)   # checkpoints from before demo_every have none
         log_path = Path(self.config['run_path']) / "state_log.pt"
         if self.state_log is not None and log_path.exists():
             # Keep appending to it; the next save would otherwise overwrite it with only the new records
@@ -1515,6 +1560,9 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                     print("Stop requested, ending learning loop.")
                     break
                 self.curr_epoch = epoch
+                # Periodic expert demo (epoch 0 too, unless the library already seeded the buffer)
+                if self.demo_every > 0 and epoch % self.demo_every == 0 and (epoch > 0 or not self.library_in_buffer):
+                    self._add_demo(epoch)
                 model_loss = self.train(epoch)
                 if (epoch % 10) == 0:
                     print(f"Training done at {epoch}".format(epoch))

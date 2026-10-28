@@ -13,6 +13,10 @@ a conditional model encode the goal, and lets eval report the distance to it.
     # live: teleop the arm to the goal pose, press Enter to capture
     python -m src.make_goal --config configs_final/hardware_cvae_yz_2 --local --live --name top_right
 
+    # live, continuous: a goal every second while you teleop, saved as the goal
+    # sequence data/goals/cup_task/000.npz, 001.npz, ... (Ctrl-C or --count stops)
+    python -m src.make_goal --config configs_final/hardware_cvae_yz_2 --local --live --every 1.0 --name cup_task
+
 File contents::
 
     image    (H, W, 3) uint8   native RGB frame
@@ -26,6 +30,7 @@ Author: Kyle Thompson
 import argparse
 import json
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -57,8 +62,9 @@ def from_library(name, episode, step):
     return data['images'][step], data['ee_pos'][step], meta
 
 
-def from_live(config_name, local, home):
-    """Teleop to the goal pose and capture it -> (image, ee_pos, meta)."""
+@contextmanager
+def live_env(config_name, local):
+    """The config's hardware env -> (env, hardware config); shut down on exit."""
     config = load_config(config_name)
     hw_cfg = dict(config.get('hardware') or {})
     if local and hw_cfg.get('robot') == 'remote':
@@ -70,6 +76,25 @@ def from_live(config_name, local, home):
         rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     env = make_hardware_env(hw_cfg)
     try:
+        yield env, hw_cfg
+    finally:
+        env.shutdown()
+        env.destroy_node()
+        if ros:
+            import rclpy
+            if rclpy.ok():
+                rclpy.shutdown()
+
+
+def live_meta(env, hw_cfg, config_name, image, source='live'):
+    return {'source': source, 'config': config_name, 'camera': hw_cfg.get('camera'),
+            'resolution': [int(image.shape[0]), int(image.shape[1])],
+            'plane': getattr(env, 'plane', None)}
+
+
+def from_live(config_name, local, home):
+    """Teleop to the goal pose and capture it -> (image, ee_pos, meta)."""
+    with live_env(config_name, local) as (env, hw_cfg):
         if home:
             env.reset()
         env.set_mode('teleop')
@@ -82,17 +107,56 @@ def from_live(config_name, local, home):
         ee_pos = env.step(None)[0]
         if image is None:
             raise RuntimeError('Could not read a frame from the camera')
-        meta = {'source': 'live', 'config': config_name, 'camera': hw_cfg.get('camera'),
-                'resolution': [int(image.shape[0]), int(image.shape[1])],
-                'plane': getattr(env, 'plane', None)}
-        return image, ee_pos, meta
-    finally:
-        env.shutdown()
-        env.destroy_node()
-        if ros:
-            import rclpy
-            if rclpy.ok():
-                rclpy.shutdown()
+        return image, ee_pos, live_meta(env, hw_cfg, config_name, image)
+
+
+def stream_live(config_name, local, home, every, count, out_dir):
+    """
+    Capture a goal every ``every`` s while the keyboard teleop drives, as the
+    goal sequence ``out_dir/000.npz, 001.npz, ...`` (filename order = visit
+    order). Starts at the first key press; stops after ``count`` goals or on
+    Ctrl-C. The arm keeps moving between captures, so each frame and EE
+    position are read back to back rather than after a settle.
+    """
+    with live_env(config_name, local) as (env, hw_cfg):
+        if home:
+            env.reset()
+        env.set_mode('teleop')
+        print(f'Drive with the keyboard teleop; a goal is saved every {every:g} s from the first '
+              f'key press{f" ({count} goals)" if count else ""}. Ctrl-C stops.')
+        while not env.wait_for_teleop(10.0):
+            print('Waiting for teleop input...')
+        saved, t0, tick = 0, time.time(), None
+        try:
+            while not count or saved < count:
+                if tick is not None:
+                    time.sleep(max(0.0, tick + every - time.time()))
+                tick = time.time()
+                image = env.render(native=True)
+                ee_pos = np.asarray(env.step(None)[0], dtype=np.float32).reshape(3)
+                if image is None or not np.any(ee_pos):
+                    print(f'  t {tick - t0:5.1f}s: no frame or EE position (failed TF read); skipped')
+                    continue
+                meta = live_meta(env, hw_cfg, config_name, image, source='live_stream')
+                meta.update(index=saved, t=round(tick - t0, 3))
+                save_goal(out_dir / f'{saved:03d}.npz', image, ee_pos, meta)
+                saved += 1
+        except KeyboardInterrupt:
+            pass
+        finally:
+            env.set_mode('policy')   # stops the arm
+        print(f'Saved {saved} goals to {out_dir}')
+
+
+def save_goal(out, image, ee_pos, meta):
+    """Write one goal (``.npz``) and its ``.png`` preview."""
+    meta['created'] = datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
+    out.parent.mkdir(parents=True, exist_ok=True)   # --name <sequence>/<NN_name> makes a goal sequence directory
+    np.savez_compressed(out, image=np.asarray(image, dtype=np.uint8), ee_pos=ee_pos,
+                        meta=np.array(json.dumps(meta)))
+    cv2.imwrite(str(out.with_suffix('.png')), cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
+    print(f'Saved {out} ({image.shape[1]}x{image.shape[0]}, '
+          f'ee_pos [{", ".join(f"{v:.3f}" for v in ee_pos)}]) and a .png preview')
 
 
 def main():
@@ -109,12 +173,27 @@ def main():
                         help='--live: run the Stretch env in this process even if the config says robot: remote.')
     parser.add_argument('--no-home', action='store_true', help='--live: start teleop from the current pose.')
     parser.add_argument('--force', action='store_true', help='Overwrite an existing goal.')
+    parser.add_argument('--every', type=float,
+                        help='--live: save a goal every EVERY s while you teleop, as the goal sequence '
+                             'data/goals/<name>/000.npz, 001.npz, ... (Ctrl-C stops).')
+    parser.add_argument('--count', type=int, default=0, help='--every: stop after this many goals (0: Ctrl-C).')
     args = parser.parse_args()
 
     if args.live == (args.library is not None):
         parser.error('give exactly one of --library or --live')
     if args.live and not args.config:
         parser.error('--live needs --config')
+    if args.every is not None:
+        if not args.live:
+            parser.error('--every needs --live')
+        if args.every <= 0:
+            parser.error('--every must be > 0')
+        out_dir = GOAL_PATH / args.name
+        if out_dir.exists() and any(out_dir.iterdir()):
+            # --force can't help: leftover goals past the new count would stay in the sequence
+            parser.error(f'{out_dir} is not empty; pick a new --name')
+        stream_live(args.config, args.local, not args.no_home, args.every, args.count, out_dir)
+        return
     out = GOAL_PATH / f'{args.name}.npz'
     if out.exists() and not args.force:
         parser.error(f'{out} exists; use --force to overwrite')
@@ -126,14 +205,7 @@ def main():
     ee_pos = np.asarray(ee_pos, dtype=np.float32).reshape(3)
     if not np.any(ee_pos):
         raise RuntimeError('EE position is all zeros (TF lookup failed); not saving this goal')
-    meta['created'] = datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
-
-    out.parent.mkdir(parents=True, exist_ok=True)   # --name <sequence>/<NN_name> makes a goal sequence directory
-    np.savez_compressed(out, image=np.asarray(image, dtype=np.uint8), ee_pos=ee_pos,
-                        meta=np.array(json.dumps(meta)))
-    cv2.imwrite(str(out.with_suffix('.png')), cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
-    print(f'Saved {out} ({image.shape[1]}x{image.shape[0]}, '
-          f'ee_pos [{", ".join(f"{v:.3f}" for v in ee_pos)}]) and a .png preview')
+    save_goal(out, image, ee_pos, meta)
 
 
 if __name__ == '__main__':
