@@ -42,7 +42,7 @@ from src.data_gen.gen_fetch import (
 )
 from src.eval import Evaluator, Plotter
 from src.model.loss import RSSMLoss
-from src.preprocess import data_cfg_with_defaults, preprocess
+from src.preprocess import data_cfg_with_defaults, preprocess, preprocess_np, to_tensor
 from src.replay_buffer import ReplayBuffer
 from src.utils import cond_fields, set_seed
 
@@ -900,7 +900,7 @@ import matplotlib.pyplot as plt
 import cv2
 # ROS-free: rclpy is imported only when the configured env runs ROS in-process
 from src.remote_env import control_period, make_hardware_env, uses_ros
-from src.state_log import StateLog, log_states_enabled
+from src.state_log import StateLog, log_states_enabled, split_segments
 class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
     """
     Closed-loop trainer for real-world hardware experiments that selects actions
@@ -1600,15 +1600,27 @@ class HardwareOfflineTrainer(ClosedLoopHardwareTrainer):
     nothing is evicted); each epoch runs closed_loop.num_batches batches of
     train.batch_size sampled from it. Evaluate afterwards on the robot with the
     closed-loop config (train.load_path + eval_only).
+
+    With ``closed_loop.replay_log`` (an online run's ``state_log.pt``) it
+    instead replays that run's buffer schedule: a FIFO buffer of
+    ``buffer_capacity`` seeded like the online run (the training split, or with
+    ``epochs_warmup < 0`` the logged epoch -1 rollouts), then each epoch trains
+    and adds the windows logged at that epoch, with ``demo_every`` demos as
+    online. Use the online run's data/closed_loop settings.
     """
     def __init__(self, dataset, model, config, device):
         BaseTrainer.__init__(self, dataset, model, config, device)   # split, optimizer, loss, plotter
         self.env = None             # main.py skips the robot visualization without an env
         self.uses_ros = False       # train() checks _ros_ok()
         self.stop_requested = False
+        self.closed_cfg = config.get('closed_loop', {})
         self.num_batches = config['closed_loop']['num_batches']
         self.past_length = config['trans']['past_length']
         self.pred_length = config['trans']['pred_length']
+        self.replay_log = self.closed_cfg.get('replay_log')
+        if self.replay_log:
+            self._init_replay(config, device)
+            return
         # train() samples min(batch_size, num_rollout_steps); there are no rollouts here
         self.num_rollout_steps = self.batch_size
         self.replay_buffer = ReplayBuffer(self.in_image_shape, model.control_size,
@@ -1619,13 +1631,90 @@ class HardwareOfflineTrainer(ClosedLoopHardwareTrainer):
                                    cond=c[0] if c else None)
         print(f"Replay buffer holds all {self.replay_buffer.size} training windows (offline)")
 
+    def _init_replay(self, config, device):
+        """Buffer, seed and per-epoch segments for ``closed_loop.replay_log`` (see the class doc)."""
+        path = Path(self.replay_log)
+        path = path if path.is_absolute() else PROJECT_ROOT / path
+        self.log = torch.load(path, weights_only=False, mmap=True)   # mmap: raw frames can be many GB
+        self.data_cfg = data_cfg_with_defaults(config['data'])
+        self.cond_fields = cond_fields(config)
+        base = getattr(self.dataset, 'dataset', None)
+        res = [int(self.log['images'].shape[1]), int(self.log['images'].shape[2])]
+        if (self.data_cfg['crop'] is not None and base is not None
+                and base.recording.get('resolution') != res):
+            raise ValueError(f"data.crop is in native pixels but replay_log frames are {res}, "
+                             f"data.libraries {base.recording.get('resolution')}")
+        if self.log['action'].shape[1] < self.model.control_size:
+            raise ValueError(f"replay_log records {self.log['action'].shape[1]}D actions, "
+                             f"trans.control_size is {self.model.control_size}")
+        period = control_period(config.get('hardware'))
+        self.replay_epochs = {}   # logged epoch -> its (start, end) segments, in log order
+        for start, end in split_segments(self.log, period):
+            self.replay_epochs.setdefault(int(self.log['epoch'][start]), []).append((start, end))
+
+        # As online: sample min(batch_size, num_rollout_steps) from a FIFO of buffer_capacity
+        self.num_rollout_steps = config['closed_loop']['num_rollout_steps']
+        self.replay_buffer = ReplayBuffer(self.in_image_shape, self.model.control_size,
+                                          config['closed_loop']['buffer_capacity'], device, config)
+        if config['closed_loop'].get('epochs_warmup', 3) >= 0:
+            for i in range(len(self.dataset)):
+                x, x_next, u, *c = self.dataset[i]
+                self.replay_buffer.add(img=x, action=u, reward=0.0, next_img=x_next, done=False,
+                                       cond=c[0] if c else None)
+        else:
+            self._add_replay(-1)   # the online run seeded with random robot rollouts instead
+        self.library_in_buffer = self.replay_buffer.size > 0 and -1 not in self.replay_epochs
+        self._init_demos()
+        epochs = sorted(e for e in self.replay_epochs if e >= 0)
+        print(f"Replay of {path}: {len(self.log['phase'])} frames in "
+              f"{sum(map(len, self.replay_epochs.values()))} segments over epochs "
+              f"{epochs[0] if epochs else '-'}-{epochs[-1] if epochs else '-'}; buffer "
+              f"{self.replay_buffer.size}/{self.replay_buffer.capacity} after seeding")
+        if epochs and self.num_epochs > epochs[-1] + 1:
+            print(f"Replay: epochs {epochs[-1] + 1}-{self.num_epochs - 1} have no logged rollouts "
+                  f"and train on the buffer as it stands")
+
+    def _add_replay(self, epoch):
+        """
+        Add the windows logged at ``epoch``, in log order, as collect_rollouts
+        added them online: every past+pred span within a segment, preprocessed
+        like the library frames, skipping windows whose past frames have a
+        failed EE read when conditional. Returns the number added.
+        """
+        P, F = self.past_length, self.pred_length
+        added = 0
+        for start, end in self.replay_epochs.get(epoch, []):
+            if end - start < P + F:
+                continue
+            frames = np.stack([preprocess_np(f, self.data_cfg) for f in self.log['images'][start:end].numpy()])
+            actions = self.log['action'][start:end, :self.model.control_size].float()
+            ee = self.log['ee_pos'][start:end][:, self.cond_fields].float() if self.cond_fields else None
+            for s in range(end - start - (P + F) + 1):
+                cond = ee[s:s + P] if ee is not None else None
+                if cond is not None and not (cond != 0).any(dim=-1).all():
+                    continue
+                self.replay_buffer.add(img=to_tensor(frames[s:s + P]), action=actions[s + P - 1:s + P - 1 + F],
+                                       reward=0.0, next_img=to_tensor(frames[s + P:s + P + F]), done=False,
+                                       cond=cond)
+                added += 1
+        return added
+
     def learn(self):
         try:
             pbar = tqdm(range(self.start_epoch, self.num_epochs), desc="Training (offline)")
             for epoch in pbar:
                 self.curr_epoch = epoch
+                if self.replay_log:
+                    # Same order as ClosedLoopHardwareTrainer.learn: demo, train, then this epoch's rollouts
+                    if (self.demo_every > 0 and epoch % self.demo_every == 0
+                            and (epoch > 0 or not self.library_in_buffer)):
+                        self._add_demo(epoch)
                 model_loss = self.train(epoch)
-                pbar.set_postfix({'Model Loss': f"{model_loss:.4f}"})
+                postfix = {'Model Loss': f"{model_loss:.4f}"}
+                if self.replay_log:
+                    postfix['Added'] = self._add_replay(epoch)
+                    postfix['Buffer'] = self.replay_buffer.size
+                pbar.set_postfix(postfix)
                 self.plotter.save(self.config['run_path'])
                 self._end_epoch(epoch)
         except KeyboardInterrupt:
@@ -1633,7 +1722,14 @@ class HardwareOfflineTrainer(ClosedLoopHardwareTrainer):
             print('Manual interrupt occured, ending training')
 
     def _checkpoint_extra(self):
+        if self.replay_log:   # the buffer's contents depend on the epochs replayed so far
+            return {'replay_buffer': self.replay_buffer.state_dict(), 'demo_next': self._demo_next}
         return {}   # the replay buffer is rebuilt from the library at startup
 
     def _restore_extra(self, state):
-        pass
+        if self.replay_log:
+            if 'replay_buffer' not in state:
+                raise ValueError('closed_loop.replay_log: this checkpoint has no replay buffer '
+                                 '(saved without replay); resume it without replay_log')
+            self.replay_buffer.load_state_dict(state['replay_buffer'])
+            self._demo_next = state.get('demo_next', 0)

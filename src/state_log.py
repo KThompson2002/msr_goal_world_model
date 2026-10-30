@@ -37,6 +37,25 @@ def log_states_enabled(hw_cfg):
     return bool((hw_cfg or {}).get('log_states', False))
 
 
+def split_segments(log, period, max_gap=2.0):
+    """
+    [(start, end), ...] index ranges of uninterrupted frames in a saved log
+    (the dict :meth:`StateLog.save` writes), in log order. A segment ends
+    where ``epoch``, ``rollout`` or ``phase`` changes, ``step`` doesn't follow
+    on, or two frames are more than ``max_gap`` control periods apart (a
+    failed camera read adds no record, so it only shows up as a gap in ``t``).
+    """
+    epoch, rollout, step = (log[k].numpy() for k in ('epoch', 'rollout', 'step'))
+    t, phase = log['t'].numpy(), log['phase']
+    n = len(phase)
+    cuts = [0]
+    for i in range(1, n):
+        if (epoch[i] != epoch[i - 1] or rollout[i] != rollout[i - 1] or phase[i] != phase[i - 1]
+                or step[i] != step[i - 1] + 1 or t[i] - t[i - 1] > max_gap * period):
+            cuts.append(i)
+    return list(zip(cuts, cuts[1:] + [n])) if n else []
+
+
 class StateLog:
     def __init__(self):
         self.records = []
