@@ -25,7 +25,7 @@ import torch
 
 from src.episode_store import MUST_MATCH, EpisodeLibrary
 from src.preprocess import data_cfg_with_defaults, output_hw, preprocess_np, to_tensor
-from src.utils import cond_fields
+from src.utils import cond_fields, cond_state
 
 
 PROJECT_ROOT = Path(__file__).parent.parent
@@ -214,7 +214,10 @@ class SequenceDataset(torch.utils.data.Dataset):
             self.actions.append(torch.from_numpy(skip_actions(ep['action'], k, hold_idx)))
             if self.conditional:
                 # Position at each kept frame (read as its action started), not averaged
-                self.ee_pos.append(torch.from_numpy(ep['ee_pos'][::k][:, self.cond_fields].astype(np.float32)))
+                # self.ee_pos.append(torch.from_numpy(ep['ee_pos'][::k][:, self.cond_fields].astype(np.float32)))
+                state = cond_state(self.cond_fields, ep['ee_pos'][::k], ep['finger'][::k])
+                self.ee_pos.append(state)
+
             self.episodes.append({'library': lib_cfg['name'], 'position': i, **entry})
 
     def _check_config(self, config):

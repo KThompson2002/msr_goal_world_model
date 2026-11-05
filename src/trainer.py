@@ -44,7 +44,7 @@ from src.eval import Evaluator, Plotter
 from src.model.loss import RSSMLoss
 from src.preprocess import data_cfg_with_defaults, preprocess, preprocess_np, to_tensor
 from src.replay_buffer import ReplayBuffer
-from src.utils import cond_fields, set_seed
+from src.utils import cond_fields, set_seed, cond_state
 
 
 PROJECT_ROOT = Path(__file__).parent.parent
@@ -1161,10 +1161,11 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
 
     def _read_goal(self, goal_file):
         """One goal file -> ``{'name', 'image' [3, h, w], 'ee_pos' (3,) or None}``."""
-        ee_pos = None
+        ee_pos, finger = None, None
         if goal_file.suffix == '.npz':
             with np.load(goal_file) as goal:
                 raw, ee_pos = goal['image'], goal['ee_pos'].astype(np.float32)
+                finger = float(goal['finger']) if 'finger' in goal.files else None
         else:
             import imageio.v3 as iio
             raw = iio.imread(str(goal_file))[..., :3]   # drop alpha if present
@@ -1176,12 +1177,16 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
             raise ValueError(f'goal {goal_file.name} preprocesses to {tuple(g.shape[1:])}, '
                              f'model expects {tuple(self.in_image_shape[1:])}')
         pos = '' if ee_pos is None else f", EE [{', '.join(f'{v:.3f}' for v in ee_pos)}]"
+        if 3 in self.cond_fields and finger is None:
+            raise ValueError(f'goal {goal_file.name} has no finger reading, but vae.cond_fields uses the '
+                            f'finger; re-make it with src/make_goal.py')
         print(f"[goal] loaded {goal_file.name}{pos}")
-        return {'name': goal_file.stem, 'image': g, 'ee_pos': ee_pos}
+        return {'name': goal_file.stem, 'image': g, 'ee_pos': ee_pos, 'finger': finger}
 
     def _set_goal(self, i):
         """Make goal ``i`` of the sequence the planner's target."""
         goal = self.goal_sequence[i]
+        finger = np.nan if goal['finger'] is None else goal['finger']
         self.goal_idx = i
         self._goal_hits = 0                                                     # consecutive frames within the threshold
         self.goal_image = goal['image']                                         # for the eval video
@@ -1190,8 +1195,9 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         self._goal_c = None
         if self.model.cond_size:
             # The goal's own measured position: (image, position) as captured together
-            self._goal_c = torch.as_tensor(self.goal_ee_pos[self.cond_fields], dtype=torch.float32,
-                                           device=self.device)[None]            # [1, cond]
+            # self._goal_c = torch.as_tensor(self.goal_ee_pos[self.cond_fields], dtype=torch.float32,
+            #                                device=self.device)[None]            # [1, cond]
+            self._goal_c = cond_state(self.cond_fields, goal['ee_pos'], finger).to(self.device)[None]
         self._encode_goal(self._goal_c)
 
     def reset_goal_sequence(self):
@@ -1273,7 +1279,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
 
     def _restore_extra(self, state):
         self.replay_buffer.load_state_dict(state['replay_buffer'])
-        self.num_logged_rollouts = state['num_logged_rollouts']
+        self.num_logged_rollouts = state.get('num_logged_rollouts', 0)
         self._demo_next = state.get('demo_next', 0)   # checkpoints from before demo_every have none
         log_path = Path(self.config['run_path']) / "state_log.pt"
         if self.state_log is not None and log_path.exists():
@@ -1435,7 +1441,8 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
             act_buffer.append(act)
             if self.cond_fields:
                 # obs: EE position read as this action starts, i.e. where img was taken
-                cond_buffer.append(torch.as_tensor(np.asarray(obs)[self.cond_fields], dtype=torch.float32))
+                # cond_buffer.append(torch.as_tensor(np.asarray(obs)[self.cond_fields], dtype=torch.float32))
+                cond_buffer.append(cond_state(self.cond_fields, obs, info['finger']))
             self._goal_progress(frame_buffer[-1], obs)   # goal sequence: move on once this goal is reached
 
             # Add sample to replay buffer
@@ -1688,7 +1695,9 @@ class HardwareOfflineTrainer(ClosedLoopHardwareTrainer):
                 continue
             frames = np.stack([preprocess_np(f, self.data_cfg) for f in self.log['images'][start:end].numpy()])
             actions = self.log['action'][start:end, :self.model.control_size].float()
-            ee = self.log['ee_pos'][start:end][:, self.cond_fields].float() if self.cond_fields else None
+            # ee = self.log['ee_pos'][start:end][:, self.cond_fields].float() if self.cond_fields else None
+            ee = (cond_state(self.cond_fields, self.log['ee_pos'][start:end].numpy(),
+                               self.log['finger'][start:end].numpy()) if self.cond_fields else None)
             for s in range(end - start - (P + F) + 1):
                 cond = ee[s:s + P] if ee is not None else None
                 if cond is not None and not (cond != 0).any(dim=-1).all():

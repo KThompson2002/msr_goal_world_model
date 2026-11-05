@@ -17,7 +17,7 @@ from src.data_gen.gen_fetch import (
     is_robot_contact_geometry,
     process_image,
 )
-from src.utils import cond_fields
+from src.utils import cond_fields, cond_state
 
 
 class Plotter():
@@ -168,7 +168,7 @@ class Evaluator():
 
         model.eval()
         # obs, _ = env.reset(seed=env_reset_seed)
-        obs, _ = env.reset()
+        obs, info = env.reset()
         frame_buffer = []
         true_frames = []
         recon_frames = []
@@ -190,7 +190,8 @@ class Evaluator():
             frame_buffer.append(process_image(first_render_raw, self.dataset_name, downscale=True).permute(2, 0, 1))
         # CVAE condition per frame_buffer frame: the measured EE position (hardware obs)
         fields = cond_fields(trainer.config)
-        cond_buffer = [torch.as_tensor(np.asarray(obs)[fields], dtype=torch.float32)] * past_len if fields else None
+        # cond_buffer = [torch.as_tensor(np.asarray(obs)[fields], dtype=torch.float32)] * past_len if fields else None
+        cond_buffer = [cond_state(fields, obs, info['finger'])] * past_len if fields else None
 
         if closed_loop_policy in ['informative', 'maxdyn', 'pixel', 'goal']:
             trainer._init_cem_mu_sig()
@@ -238,7 +239,10 @@ class Evaluator():
             next_render_raw = env.render()
             if fields:
                 # Position where next_render_raw was taken; step(None) only reports
-                next_cond = torch.as_tensor(np.asarray(env.step(None)[0])[fields], dtype=torch.float32)
+                # next_cond = torch.as_tensor(np.asarray(env.step(None)[0])[fields], dtype=torch.float32)
+                o, _, _, _, info = env.step(None)   # position where next_render_raw was taken; only reports
+                next_cond = cond_state(fields, o, info['finger'])
+
 
 
             # Model rollout over the planned action sequence
@@ -329,17 +333,19 @@ class Evaluator():
         pred_len = model.pred_length
         fields = cond_fields(trainer.config)
 
-        def measured(o):
-            return torch.as_tensor(np.asarray(o)[fields], dtype=torch.float32)
+        def measured(o, info):
+            # return torch.as_tensor(np.asarray(o)[fields], dtype=torch.float32)
+            return cond_state(fields, o, info['finger'])
 
         model.eval()
         obs, _ = env.reset()
         first_raw = env.render()
         if first_raw is None:
             raise RuntimeError('No image from the robot camera after reset')
+        obs, _, _, _, info = env.step(None)   # reports only: the reset gives no finger reading
         # Prime the window (and its conditions) with the reset frame/position
         frame_buffer = [process_image(first_raw, self.dataset_name, downscale=True).permute(2, 0, 1)] * past_len
-        cond_buffer = [measured(obs)] * past_len if fields else None
+        cond_buffer = [measured(obs, info)] * past_len if fields else None
 
         teleop = getattr(trainer, 'eval_teleop', False)
         A = trainer.action_dim
@@ -402,7 +408,7 @@ class Evaluator():
                     env.step(np.zeros(A))
                     last_send = tick = None
                     continue
-                obs, rew, _, _, _ = env.step(None if teleop else act.cpu().numpy())   # teleop: just reads the state
+                obs, rew, _, _, info = env.step(None if teleop else act.cpu().numpy())   # teleop: just reads the state
                 now = time.time()
                 if last_send is not None:
                     periods.append(now - last_send)
@@ -411,7 +417,7 @@ class Evaluator():
                 # Frame k and the EE position where it was taken
                 frame_buffer.append(process_image(raw, self.dataset_name, downscale=True).permute(2, 0, 1))
                 if fields:
-                    c_k = measured(obs)
+                    c_k = measured(obs, info)
                     if not (c_k != 0).any():
                         print(f"All-zero EE position at step {step_idx} (failed TF read?); conditioning on it anyway")
                     cond_buffer.append(c_k)

@@ -90,6 +90,15 @@ def wrapped_angle_error(pred, true):
     return (diff + math.pi) % (2 * math.pi) - math.pi
 
 
+def cond_state(fields, ee_pos, finger):
+    """Establish condition state"""
+    ee_pos = np.asarray(ee_pos, dtype=np.float32)
+    finger = np.asarray(finger, dtype=np.float32)
+    state = np.concatenate([ee_pos, finger[..., None]], axis=-1)
+    # Protect from failed reading
+    state[~ee_pos.any(axis=-1)] = 0.0
+    return torch.from_numpy(state[..., fields])
+
 #
 # ----- Latent-space distribution metrics -----
 # Each operates on a tensor of per-dim latent means ``mu_vec`` with the batch
