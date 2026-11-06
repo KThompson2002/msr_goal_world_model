@@ -201,7 +201,10 @@ class SequenceDataset(torch.utils.data.Dataset):
                 raise ValueError(f"data.crop is in native pixels but library {lib_cfg['name']} has "
                                  f"resolution {rec.get('resolution')}, not {self.recording.get('resolution')}")
         fields = rec['action_fields']
-        hold_idx = fields.index('gripper') if 'gripper' in fields else None
+        # A latched gripper target keeps its last value over a skipped block; a
+        # velocity-mode direction is averaged like the arm velocities
+        latch = rec.get('gripper_mode', 'latch') == 'latch'
+        hold_idx = fields.index('gripper') if 'gripper' in fields and latch else None
         sources = lib_cfg.get('sources')
         keep = lib_cfg.get('episodes')
         for i, entry in enumerate(lib.episodes):
@@ -230,6 +233,13 @@ class SequenceDataset(torch.utils.data.Dataset):
                 f"{self.control_period:.3f}s (recorded {self.recording['control_period']}s x "
                 f"frame_skip {self.frame_skip}); the robot would run actions for a different "
                 f"time than the model learned")
+        if hw_cfg and 'gripper' in self.action_fields:
+            mode = hw_cfg.get('gripper_mode', 'latch')
+            recorded = self.recording.get('gripper_mode', 'latch')
+            if mode != recorded:
+                raise ValueError(
+                    f"hardware.gripper_mode is '{mode}' but the data was recorded with "
+                    f"'{recorded}'; the gripper action would mean something else on the robot")
         if hw_cfg and config.get('closed_loop', {}).get('closed_loop', False):
             # Until the control loop uses src.preprocess, it sees env.render(): a plain
             # cv2.resize of the full frame to hardware.image_size

@@ -654,12 +654,16 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
           observation and the predictive prior:
           ``KL( q(z_{t+1} | o_hat_{t+1})  ||  p(z_{t+1} | g(h_t, z_t, u_t)) )``.
         - ``'goal'`` -- minus the KL from the decoded posterior to the goal's.
+        - ``'goal_mse'`` -- minus the pixel MSE between the one-step prediction
+          ``decode(mu_p(h_0, z_t, u_0), c_t)`` and the decoded goal
+          ``decode(mu_goal, c_goal)``; only the first action is scored.
         - ``'goal_pixel'`` / ``'goal_informative'`` -- both terms from the same
           rollout, each standardized across the candidates (so ``goal_weight``
           is its share of the ranking at any state):
           ``goal_weight * z(-goal KL) + (1 - goal_weight) * z(pixel | informative)``.
         """
         explore = self.MIXED_OBJECTIVES.get(self.obj_fun)   # None unless mixed
+        next_step = getattr(self, 'goal_next_step', False)  # set by the hardware trainer only
         with torch.no_grad(), torch.cuda.amp.autocast():
             # TODO: Compare how learning architecture has changed, since mcar performace has decreased.
             B, T, A = action_samples.shape
@@ -675,6 +679,14 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
             z = zs[:, -1] # take last timestep
             mu_q = mu_q[:, -1] # take last timestep
             log_var_q = log_var_q[:, -1] # take last timestep
+
+            if self.obj_fun == 'goal_mse':
+                # One step: decode the predicted prior mean after the first action and
+                # compare it with the decoded goal (decoder vs decoder, so its blur cancels)
+                _, _, mu_p, _ = self.model.rssm_step(h, z.unsqueeze(1), action_samples[:, 0], c_t)
+                x_pred = self.model.decode(mu_p, c_t)
+                x_pred = x_pred[0] if isinstance(x_pred, tuple) else x_pred   # uncertainty decoder
+                return -((x_pred.float() - self.goal_recon.float()) ** 2).mean(dim=(1, 2, 3))
             # old way, preserves past_length of zs?
             # z = zs.repeat(B, 1, 1)
             # mu_q = mu_q.repeat(B, 1, 1)
@@ -737,20 +749,24 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
                         # print(f"total_Kl is: {total_kl}")
                     else:
                         raise NotImplementedError(f"Objective function {self.obj_fun} not supported!")
-                    if explore:
+                    if explore and (t == 0 or not next_step):
                         total_goal += self._kl_diag_gaussian(mu_post, log_var_post, self.mu_goal.expand_as(mu_post), self.log_var_goal.expand_as(log_var_post))
                     # Goal term: KL(re-encoded post || goal). post is the freshest belief in this branch.
                     log_var_q = log_var_post
+                    if self.obj_fun == 'goal' and next_step:
+                        break   # only the first step's goal KL is scored; the rest of the horizon can't change it
 
-            info = total_kl / T  # Average info gain per step (per-candidate, shape [B])
+            goal_steps = 1 if next_step else T   # steps the goal KL was summed over
             if explore:
+                info = total_kl / T  # Average info gain per step (per-candidate, shape [B])
                 # Raw per-candidate terms for the eval plots; the standardized mix only ranks
-                self.last_obj_terms = {'goal': total_goal / T, explore: info}
+                self.last_obj_terms = {'goal': total_goal / goal_steps, explore: info}
                 w = self.goal_weight
-                return w * self._zscore(-total_goal / T) + (1 - w) * self._zscore(info)
+                return w * self._zscore(-total_goal / goal_steps) + (1 - w) * self._zscore(info)
             if self.obj_fun == 'goal':
                 # print(f"Info is: {info}")
-                return -info
+                return -total_kl / goal_steps
+            info = total_kl / T  # Average info gain per step (per-candidate, shape [B])
 
             return info
 
@@ -953,6 +969,13 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         if self.model.control_size != self.action_dim:
             raise ValueError(f'trans.control_size is {self.model.control_size} but the hardware env '
                              f'has {self.action_dim}D actions (hardware.gripper adds one)')
+        # The gripper action must mean what the config (and so the data check) says
+        if self.action_dim == 3:
+            env_mode = getattr(self.env, 'gripper_mode', 'latch')
+            cfg_mode = (hw_cfg or {}).get('gripper_mode', 'latch')
+            if env_mode != cfg_mode:
+                raise ValueError(f"hardware.gripper_mode is '{cfg_mode}' but the env runs '{env_mode}' "
+                                 f"(remote: check the env server's config)")
 
         # Re-env is set
         self.closed_cfg = config.get('closed_loop', {})
@@ -976,7 +999,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         # 'goal' plans toward closed_loop.goal_path (see src/make_goal.py); the mixed
         # ones split the ranking between the goal and an exploration term by goal_weight
         self.obj_fun = self.closed_cfg.get('objective', 'pixel')
-        objectives = ('pixel', 'informative', 'maxdyn', 'goal', *self.MIXED_OBJECTIVES)
+        objectives = ('pixel', 'informative', 'maxdyn', 'goal', 'goal_mse', *self.MIXED_OBJECTIVES)
         if self.obj_fun not in objectives:
             raise ValueError(f"closed_loop.objective must be {' | '.join(objectives)}, got '{self.obj_fun}'")
         self.goal_weight = None
@@ -986,6 +1009,9 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                 raise ValueError(f"closed_loop.objective '{self.obj_fun}' needs closed_loop.goal_weight "
                                  f"in [0, 1], got {self.goal_weight!r}")
             self.goal_weight = float(self.goal_weight)
+        # closed_loop.goal_next_step: score the goal KL only after the first planned action
+        # (t+1) instead of averaging it over the plan horizon (exploration terms keep the horizon)
+        self.goal_next_step = bool(self.closed_cfg.get('goal_next_step', False))
         self.goal_image = None
         self.goal_ee_pos = None
         self.goal_sequence = []   # goal_path's goal(s), in order (_load_goal)
@@ -993,7 +1019,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         # closed_loop.eval_teleop: the keyboard drives the eval rollout, scored by measured
         # pixel KL and (with a goal_path) goal KL whatever the objective
         self.eval_teleop = bool(self.closed_cfg.get('eval_teleop', False))
-        if (self.obj_fun == 'goal' or self.obj_fun in self.MIXED_OBJECTIVES
+        if (self.obj_fun in ('goal', 'goal_mse') or self.obj_fun in self.MIXED_OBJECTIVES
                 or (self.eval_teleop and self.closed_cfg.get('goal_path'))):
             self._load_goal(self.closed_cfg.get('goal_path'))
 
@@ -1252,8 +1278,12 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         with torch.no_grad():
             mu_g, log_var_g, _ = self.model.encode_posterior(
                 self._goal_x, cond=None if c_t is None else c_t[:, None])
-        self.mu_goal = mu_g[:, -1]
-        self.log_var_goal = log_var_g[:, -1]
+            self.mu_goal = mu_g[:, -1]
+            self.log_var_goal = log_var_g[:, -1]
+            if self.obj_fun == 'goal_mse':
+                # The goal as the decoder draws it: goal_mse's target [1, 3, h, w]
+                recon = self.model.decode(self.mu_goal, c_t)
+                self.goal_recon = recon[0] if isinstance(recon, tuple) else recon
 
     def _select_information_action(self, frame_buffer, mu=None, sigma=None, cond_buffer=None):
         if self.goal_image is not None:
@@ -1279,6 +1309,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
 
     def _restore_extra(self, state):
         self.replay_buffer.load_state_dict(state['replay_buffer'])
+        # A hardware_offline (replay_log) checkpoint logged no rollouts
         self.num_logged_rollouts = state.get('num_logged_rollouts', 0)
         self._demo_next = state.get('demo_next', 0)   # checkpoints from before demo_every have none
         log_path = Path(self.config['run_path']) / "state_log.pt"

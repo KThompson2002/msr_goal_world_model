@@ -585,10 +585,11 @@ class Evaluator():
                      *self._objective_stats([t[explore] for t in data['obj_terms']]))]
         if not data['cem_costs']:
             return []
-        goal = (obj_fun == 'goal'
+        goal = (obj_fun in ('goal', 'goal_mse')
                 or (getattr(trainer, 'goal_image', None) is not None
                     and obj_fun not in getattr(trainer, 'MIXED_OBJECTIVES', {})))
-        return [('Goal KL' if goal else 'Planner objective',
+        label = 'Goal pixel MSE' if obj_fun == 'goal_mse' else 'Goal KL'
+        return [(label if goal else 'Planner objective',
                  *self._objective_stats(data['cem_costs'], goal))]
 
     @staticmethod

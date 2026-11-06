@@ -24,7 +24,18 @@ closed, and anything inside the band keeps it, so stop commands and undecided
 planner means never move the gripper. Flips within ``gripper_dwell`` s of the last one are
 ignored. Every published message carries the current target (cbf_filter only
 forwards changes). The action reported in ``info['action']`` is the command in
-effect, with ``g`` as the binarized target (+-``max_speed``).
+effect, with ``g`` as the binarized target (+-``max_speed``). That is
+``gripper_mode='latch'`` (the default).
+
+With ``gripper_mode='velocity'`` (cbf_filter launched with ``gripper_mode:=velocity``)
+``g`` is a direction instead: outside the deadband it opens (+) or closes (-)
+the gripper at ee_velocity's fixed ``gripper_speed`` for as long as it is
+commanded, inside it stops; ee_velocity hard-limits at the open/closed
+positions. There is no dwell, and ``max_hold`` stops the gripper like the arm.
+``g`` in ``info['action']`` is the commanded value (clipped, before the deadband,
+so the model learns the deadband the way it learns the CBF walls; teleop gives
++-``max_speed`` or 0), and :meth:`take_applied` time-averages it like the velocities. ``reset`` opens by
+commanding open for ``gripper_settle`` s, so that must cover a full stroke.
 
 Teleop: this node is the only publisher to cbf_filter. Run the keyboard teleop
 remapped to ``teleop_topic``::
@@ -38,8 +49,21 @@ expiring after ``teleop_hold`` s like ee_velocity's watchdog, and ``step``
 ignores its action. :meth:`take_applied` returns the time-averaged command
 published since its last call, i.e. the action for the period just finished.
 
+Extra cameras: ``extra_cameras`` maps names to ROS image topics, e.g.
+``{wrist: /gripper_camera/color/image_rect_raw/compressed}`` for the camera on
+the robot (``sensor_msgs/CompressedImage`` if the topic ends in
+``/compressed``, else ``sensor_msgs/Image``). Each ``render`` also takes the
+newest frame of every extra camera, at the same size as the main frame
+(``native`` or ``image_size``), and the next ``step`` returns them in
+``info['extra_frames']`` (``{name: RGB array or None}``) with
+``info['extra_frame_age']`` (s since the frame arrived here) and
+``info['extra_latency']`` (arrival minus ``header.stamp``, s; only meaningful
+with the robot and laptop clocks synced, e.g. chrony). A frame's total age is
+roughly age + latency. Without extra cameras ``info`` has none of these keys.
+
 Author: Kyle Thompson
 """
+import re
 import threading
 import time
 
@@ -48,13 +72,83 @@ import numpy as np
 import rclpy
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
-from sensor_msgs.msg import JointState
+from rclpy.qos import qos_profile_sensor_data
+from rcl_interfaces.msg import ParameterType
+from rcl_interfaces.srv import GetParameters
+from sensor_msgs.msg import CompressedImage, Image, JointState
 from std_srvs.srv import Trigger
 from stretch_ee_vel_ctrl_interfaces.msg import RelativeMove
 from tf2_ros import Buffer, TransformListener
 
 GRIPPER_OPEN, GRIPPER_CLOSED = 1, -1   # self._grip_target values
 FINGER_JOINT = 'joint_gripper_finger_left'
+
+
+class RosCamera:
+    """
+    Newest frame of a ROS image topic. The callback only stores the message;
+    it is decoded when asked for, so frames nobody renders cost nothing and
+    the executor thread (which also republishes commands) is never held up.
+    """
+    def __init__(self, node, name, topic):
+        self.name = name
+        self.topic = topic
+        self.compressed = topic.rstrip('/').endswith('/compressed')
+        self._logger = node.get_logger()
+        self._clock = node.get_clock()
+        self._lock = threading.Lock()
+        self._msg = None
+        self._arrival = None      # time.monotonic() when it arrived
+        self._latency = np.nan    # arrival - header.stamp, s
+        self._first = threading.Event()
+        self._warned = set()
+        node.create_subscription(CompressedImage if self.compressed else Image, topic,
+                                 self._callback, qos_profile_sensor_data)
+
+    def _callback(self, msg):
+        now_ns = self._clock.now().nanoseconds
+        stamp_ns = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+        latency = (now_ns - stamp_ns) / 1e9 if stamp_ns > 0 else np.nan
+        with self._lock:
+            self._msg, self._arrival, self._latency = msg, time.monotonic(), latency
+        self._first.set()
+
+    def wait_first(self, timeout):
+        return self._first.wait(timeout)
+
+    def latest(self):
+        """``(BGR frame or None, age s, latency s)`` of the newest message."""
+        with self._lock:
+            msg, arrival, latency = self._msg, self._arrival, self._latency
+        if msg is None:
+            return None, np.nan, np.nan
+        return self._decode(msg), time.monotonic() - arrival, latency
+
+    def _warn_once(self, key, text):
+        if key not in self._warned:
+            self._warned.add(key)
+            self._logger.error(f"Extra camera '{self.name}' ({self.topic}): {text}")
+
+    def _decode(self, msg):
+        if self.compressed:
+            if 'compressedDepth' in msg.format:
+                self._warn_once('depth', 'compressedDepth topics are not supported; use a color topic')
+                return None
+            frame = cv2.imdecode(np.frombuffer(msg.data, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if frame is None:
+                self._warn_once('decode', f'could not decode a {msg.format!r} frame')
+            return frame
+        h, w, enc = msg.height, msg.width, msg.encoding
+        rows = np.frombuffer(msg.data, dtype=np.uint8).reshape(h, msg.step)
+        if enc in ('rgb8', 'bgr8'):
+            img = rows[:, :w * 3].reshape(h, w, 3)
+            return cv2.cvtColor(img, cv2.COLOR_RGB2BGR) if enc == 'rgb8' else img.copy()
+        if enc == 'mono8':
+            return cv2.cvtColor(np.ascontiguousarray(rows[:, :w]), cv2.COLOR_GRAY2BGR)
+        if enc in ('yuv422_yuy2', 'yuyv'):
+            return cv2.cvtColor(rows[:, :w * 2].reshape(h, w, 2), cv2.COLOR_YUV2BGR_YUY2)
+        self._warn_once('encoding', f'unsupported encoding {enc!r} (rgb8, bgr8, mono8, yuyv)')
+        return None
 
 
 class StretchHardwareEnv(Node):
@@ -76,21 +170,31 @@ class StretchHardwareEnv(Node):
             None for its default. This is what ``render(native=True)`` returns.
         ready_timeout: Seconds to wait for the home service and EE TF at startup.
         gripper: Add the gripper action component (action becomes 3D).
-        gripper_dwell: Seconds after a gripper flip during which further flips
-            are ignored (an open/close takes about a second).
+        gripper_mode: ``'latch'`` (``g`` sets a held open/closed target) or
+            ``'velocity'`` (``g`` opens/closes at a fixed speed while commanded).
+            Must match cbf_filter's ``gripper_mode``; checked at startup.
+        gripper_dwell: Latch only: seconds after a gripper flip during which
+            further flips are ignored (an open/close takes about a second).
         gripper_deadband: Fraction of ``max_speed`` around 0 where ``g`` keeps
-            the current gripper target (0 flips on any nonzero ``g``).
-        gripper_settle: Seconds ``reset`` waits after reopening a closed gripper.
+            the current gripper target (latch) or stops the gripper (velocity);
+            0 acts on any nonzero ``g``.
+        gripper_settle: Latch: seconds ``reset`` waits after reopening a closed
+            gripper. Velocity: seconds ``reset`` commands open (one full stroke).
         teleop_topic: Topic the remapped keyboard teleop publishes on.
         teleop_hold: Seconds a teleop command stays in effect without a new message.
+        extra_cameras: ``{name: ROS image topic}`` of cameras whose frames are
+            taken with each ``render`` and returned by the next ``step`` (see
+            the module docstring). Names: lowercase letters, digits, ``_``.
     """
     AXES = {'yz': ('y', 'z'), 'xy': ('x', 'y')}
     MODES = ('policy', 'teleop')
+    GRIPPER_MODES = ('latch', 'velocity')
 
     def __init__(self, plane='yz', max_hold=0.5, max_speed=0.05, publish_hz=20.0,
                  camera='/dev/video2', image_size=64, camera_resolution=None, ready_timeout=10.0,
-                 gripper=False, gripper_dwell=1.0, gripper_settle=1.0, gripper_deadband=0.5,
-                 teleop_topic='/teleop/vel_command', teleop_hold=0.25):
+                 gripper=False, gripper_mode='latch', gripper_dwell=1.0, gripper_settle=1.0,
+                 gripper_deadband=0.5, teleop_topic='/teleop/vel_command', teleop_hold=0.25,
+                 extra_cameras=None):
         super().__init__('stretch_hardware_env')
         if plane not in self.AXES:
             raise ValueError(f"plane must be 'yz' or 'xy', got '{plane}'")
@@ -100,6 +204,10 @@ class StretchHardwareEnv(Node):
         self.max_speed = float(max_speed)
         self.image_size = int(image_size)
         self.gripper = bool(gripper)
+        if gripper_mode not in self.GRIPPER_MODES:
+            raise ValueError(f'gripper_mode must be one of {self.GRIPPER_MODES}, got {gripper_mode!r}')
+        self.gripper_mode = gripper_mode
+        self.grip_velocity = self.gripper and gripper_mode == 'velocity'
         self.gripper_dwell = float(gripper_dwell)
         self.gripper_settle = float(gripper_settle)
         if not 0.0 <= gripper_deadband < 1.0:
@@ -126,11 +234,14 @@ class StretchHardwareEnv(Node):
         self._mode = 'policy'
         self._grip_target = GRIPPER_OPEN
         self._grip_time = -np.inf           # monotonic time of the last flip
+        self._grip_dir = 0                  # velocity mode: +1 opening, -1 closing, 0 stopped
+        self._grip_cmd = 0.0                # velocity mode: commanded g (pre-deadband), as recorded
         self._finger = np.nan               # measured finger joint position
         self._teleop_started = threading.Event()
-        # Time integral of the published velocity, for take_applied()
-        self._pub_vel = np.zeros(2, dtype=np.float32)
-        self._acc = np.zeros(2, dtype=np.float64)
+        # Time integral of the published velocity (and velocity-mode gripper
+        # direction, scaled to max_speed), for take_applied()
+        self._pub_vel = np.zeros(3 if self.grip_velocity else 2, dtype=np.float32)
+        self._acc = np.zeros(3 if self.grip_velocity else 2, dtype=np.float64)
         self._acc_dt = 0.0
         self._acc_last = time.monotonic()
 
@@ -141,6 +252,15 @@ class StretchHardwareEnv(Node):
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.create_timer(1.0 / publish_hz, self._publish_cmd)
+
+        self.extra_cameras = {}
+        for name, topic in (extra_cameras or {}).items():
+            if not re.fullmatch(r'[a-z0-9_]+', str(name)):
+                raise ValueError(f'extra camera name {name!r}: use lowercase letters, digits and _')
+            self.extra_cameras[name] = RosCamera(self, name, str(topic))
+        # Extra frames taken by the last render(), handed out by the next step()
+        self._extra_lock = threading.Lock()
+        self._extra_snapshot = None
 
         self._executor = SingleThreadedExecutor()
         self._executor.add_node(self)
@@ -184,8 +304,37 @@ class StretchHardwareEnv(Node):
             if time.time() > deadline:
                 raise RuntimeError('No TF base_link -> link_grasp_center -- is ee_velocity running?')
             time.sleep(0.1)
+        if self.gripper:
+            self._check_gripper_mode(timeout)
+        for cam in self.extra_cameras.values():
+            if not cam.wait_first(max(0.0, deadline - time.time()) + 2.0):
+                raise RuntimeError(f"No frames on {cam.topic} for extra camera '{cam.name}' -- is the "
+                                   f"camera driver running on the robot, and the topic name right?")
+            self.get_logger().info(f"Extra camera '{cam.name}': {cam.topic}")
         self.get_logger().info(f'Stretch env ready ({self.plane} plane, '
-                               f'max_hold={self.max_hold}s, gripper={self.gripper})')
+                               f'max_hold={self.max_hold}s, gripper={self.gripper}'
+                               f'{f" ({self.gripper_mode})" if self.gripper else ""})')
+
+    def _check_gripper_mode(self, timeout):
+        """Raise unless cbf_filter's gripper_mode matches (a cbf_filter without the parameter is latch)."""
+        cli = self.create_client(GetParameters, '/cbf_filter/get_parameters')
+        try:
+            if not cli.wait_for_service(timeout_sec=timeout):
+                raise RuntimeError('/cbf_filter/get_parameters not available')
+            fut = cli.call_async(GetParameters.Request(names=['gripper_mode']))
+            deadline = time.time() + timeout
+            while not fut.done():   # the executor thread completes it
+                if time.time() > deadline:
+                    raise RuntimeError('No answer from /cbf_filter/get_parameters')
+                time.sleep(0.05)
+            values = fut.result().values
+            remote = (values[0].string_value.lower()
+                      if values and values[0].type == ParameterType.PARAMETER_STRING else 'latch')
+        finally:
+            self.destroy_client(cli)
+        if remote != self.gripper_mode:
+            raise RuntimeError(f"hardware.gripper_mode is '{self.gripper_mode}' but cbf_filter runs "
+                               f"gripper_mode:={remote}; relaunch one of them to match")
 
     # ---- command publishing (call with self._lock held unless noted) ----
 
@@ -200,25 +349,46 @@ class StretchHardwareEnv(Node):
             now = time.monotonic()
             self._integrate(now)
             if not self._publishing:
-                self._pub_vel = np.zeros(2, dtype=np.float32)
+                self._pub_vel = np.zeros_like(self._pub_vel)
                 return
             hold = self.teleop_hold if self._mode == 'teleop' else self.max_hold
-            if np.any(self._cmd != 0.0) and now - self._cmd_time > hold:
+            if (np.any(self._cmd != 0.0) or self._grip_cmd != 0.0) and now - self._cmd_time > hold:
                 self._cmd = np.zeros(2, dtype=np.float32)
+                self._set_grip_dir(0)
                 if self._mode == 'policy':
-                    self.get_logger().warn(f'No new action within max_hold={self.max_hold}s; stopping')
+                    self.get_logger().warning(f'No new action within max_hold={self.max_hold}s; stopping')
             msg = RelativeMove()
             setattr(msg, 'd' + self.axes[0], float(self._cmd[0]))
             setattr(msg, 'd' + self.axes[1], float(self._cmd[1]))
             msg.gripper = self._grip_msg_value()
             self.cmd_pub.publish(msg)
-            self._pub_vel = self._cmd.copy()
+            self._pub_vel = self._applied_velocity()
 
     def _grip_msg_value(self):
         if not self.gripper:
             return RelativeMove.GRIPPER_HOLD
+        if self.grip_velocity:   # +1/-1/0 == GRIPPER_OPEN/CLOSED/HOLD
+            return int(self._grip_dir)
         return (RelativeMove.GRIPPER_OPEN if self._grip_target == GRIPPER_OPEN
                 else RelativeMove.GRIPPER_CLOSED)
+
+    def _set_grip_dir(self, d, g=None):
+        """
+        Velocity mode: set the gripper direction ``d`` that is published, and the
+        commanded ``g`` that is recorded (default ``d * max_speed``; ``step`` passes
+        the raw clipped action, so the deadband is left for the model to learn,
+        like the CBF). The last nonzero direction is the reported target.
+        """
+        self._grip_dir = int(d)
+        self._grip_cmd = float(d * self.max_speed if g is None else g)
+        if d != 0:
+            self._grip_target = GRIPPER_OPEN if d > 0 else GRIPPER_CLOSED
+
+    def _applied_velocity(self):
+        """The commanded action, for the take_applied average (gripper too in velocity mode)."""
+        if self.grip_velocity:
+            return np.append(self._cmd, self._grip_cmd).astype(np.float32)
+        return self._cmd.copy()
 
     def _request_gripper(self, target, force=False):
         """Switch the gripper target unless it flipped within gripper_dwell. Returns True on a flip."""
@@ -239,7 +409,9 @@ class StretchHardwareEnv(Node):
         self._publish_cmd()
 
     def _applied_action(self):
-        """The command in effect, in action format (g as the +-max_speed target)."""
+        """The command in effect, in action format (g as the +-max_speed target, or direction)."""
+        if self.grip_velocity:
+            return self._applied_velocity()
         a = list(self._cmd)
         if self.gripper:
             a.append(self._grip_target * self.max_speed)
@@ -253,7 +425,10 @@ class StretchHardwareEnv(Node):
                 return
             vel = np.clip([getattr(msg, 'd' + self.axes[0]), getattr(msg, 'd' + self.axes[1])],
                           -self.max_speed, self.max_speed)
-            if self.gripper and msg.gripper != RelativeMove.GRIPPER_HOLD:
+            if self.grip_velocity:
+                # Each message is a direction; HOLD (e.g. an arm key) stops the gripper
+                self._set_grip_dir(int(np.sign(msg.gripper)))
+            elif self.gripper and msg.gripper != RelativeMove.GRIPPER_HOLD:
                 self._request_gripper(GRIPPER_OPEN if msg.gripper == RelativeMove.GRIPPER_OPEN
                                       else GRIPPER_CLOSED)
             if np.any(vel != 0.0) or msg.gripper != RelativeMove.GRIPPER_HOLD:
@@ -276,10 +451,20 @@ class StretchHardwareEnv(Node):
 
     def _info(self):
         with self._lock:
-            return {'action': self._applied_action(),
+            info = {'action': self._applied_action(),
                     'gripper_target': int(self._grip_target) if self.gripper else 0,
+                    'grip_dir': int(self._grip_dir) if self.grip_velocity else 0,
                     'finger': self._finger,
                     'frame_age': float(self.last_frame_age)}
+        if self.extra_cameras:
+            with self._extra_lock:   # frames of the render() before this step, handed out once
+                snap, self._extra_snapshot = self._extra_snapshot, None
+            names = list(self.extra_cameras)
+            snap = snap or {n: (None, np.nan, np.nan) for n in names}
+            info['extra_frames'] = {n: snap[n][0] for n in names}
+            info['extra_frame_age'] = {n: float(snap[n][1]) for n in names}
+            info['extra_latency'] = {n: float(snap[n][2]) for n in names}
+        return info
 
     def step(self, action=None):
         """
@@ -289,11 +474,15 @@ class StretchHardwareEnv(Node):
 
         Returns:
             obs (EE position in base_link), reward, done, truncated, info
-            (``info['action']`` is the command in effect, gripper binarized)
+            (``info['action']`` is the command in effect: gripper binarized in
+            latch mode, the commanded ``g`` in velocity mode)
         """
         if action is not None and self._mode == 'policy':
             a = np.clip(action, self.action_space.low, self.action_space.high).astype(np.float32)
-            if self.gripper and abs(a[2]) > self.grip_threshold:
+            if self.grip_velocity:
+                with self._lock:   # inside the deadband stops the gripper; g is recorded as commanded
+                    self._set_grip_dir(np.sign(a[2]) if abs(a[2]) > self.grip_threshold else 0, g=a[2])
+            elif self.gripper and abs(a[2]) > self.grip_threshold:
                 with self._lock:
                     self._request_gripper(GRIPPER_OPEN if a[2] > 0 else GRIPPER_CLOSED)
             self._set_cmd(a[:2])
@@ -306,6 +495,7 @@ class StretchHardwareEnv(Node):
         with self._lock:
             self._mode = mode
             self._teleop_started.clear()
+            self._set_grip_dir(0)
         self._set_cmd(np.zeros(2))
         if mode == 'teleop':
             self.get_logger().info('*** TELEOP: drive with the keyboard teleop '
@@ -319,7 +509,8 @@ class StretchHardwareEnv(Node):
     def take_applied(self):
         """
         Time-averaged velocity published since the last call (gripper: target
-        now), in action format; resets the average.
+        now in latch mode, time-averaged direction in velocity mode), in action
+        format; resets the average.
         """
         with self._lock:
             self._integrate(time.monotonic())
@@ -327,7 +518,7 @@ class StretchHardwareEnv(Node):
             self._acc[:] = 0.0
             self._acc_dt = 0.0
             a = list(vel)
-            if self.gripper:
+            if self.gripper and not self.grip_velocity:
                 a.append(self._grip_target * self.max_speed)
             return np.asarray(a, dtype=np.float32)
 
@@ -348,7 +539,7 @@ class StretchHardwareEnv(Node):
         while time.time() < deadline:
             if time.time() >= next_send:
                 if futures:
-                    self.get_logger().warn('No answer from /cbf_filter/home yet; re-sending the request')
+                    self.get_logger().warning('No answer from /cbf_filter/home yet; re-sending the request')
                 futures.append(self.home_cli.call_async(Trigger.Request()))
                 next_send = time.time() + retry_every
             for fut in futures:
@@ -362,6 +553,7 @@ class StretchHardwareEnv(Node):
         """Stop, home via the blocking ``/cbf_filter/home`` service, then open the gripper."""
         with self._lock:
             self._cmd = np.zeros(2, dtype=np.float32)
+            self._set_grip_dir(0)
             self._publishing = False   # no stale commands once homing ends
         try:
             res = self._call_home()
@@ -370,7 +562,19 @@ class StretchHardwareEnv(Node):
                 self._publishing = True
         if res is None or not res.success:
             raise RuntimeError(f'homing failed: {res.message if res else "no response"}')
-        if self.gripper:
+        if self.grip_velocity:
+            # Open for a full stroke (ee_velocity stops it at the open limit). Re-set
+            # the command each tick so max_hold doesn't zero it.
+            end = time.monotonic() + self.gripper_settle
+            while time.monotonic() < end:
+                with self._lock:
+                    self._set_grip_dir(+1)
+                self._set_cmd(np.zeros(2))
+                time.sleep(0.05)
+            with self._lock:
+                self._set_grip_dir(0)
+            self._set_cmd(np.zeros(2))
+        elif self.gripper:
             with self._lock:
                 reopened = self._request_gripper(GRIPPER_OPEN, force=True)
             self._set_cmd(np.zeros(2))
@@ -399,21 +603,46 @@ class StretchHardwareEnv(Node):
         or the camera's full ``(H, W, 3)`` frame with ``native=True``. Returns
         immediately (the capture thread keeps it current); warns if the newest
         frame is older than ``max_age`` s. Its age is kept in ``last_frame_age``.
+        Also takes the extra cameras' frames for the next ``step``'s ``info``.
         """
         with self._frame_cv:
             if self._frame is None:   # startup: wait for the first frame
                 self._frame_cv.wait_for(lambda: self._frame is not None, timeout=2.0)
             frame, ts = self._frame, self._frame_time
         if frame is None:
-            self.get_logger().warn("No frame from the camera")
+            self.get_logger().warning("No frame from the camera")
+            with self._extra_lock:
+                self._extra_snapshot = None
             return None
         self.last_frame_age = time.monotonic() - ts
         if self.last_frame_age > max_age:
-            self.get_logger().warn(f"Camera frame is {self.last_frame_age * 1000:.0f} ms old")
-        frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            self.get_logger().warning(f"Camera frame is {self.last_frame_age * 1000:.0f} ms old")
+        if self.extra_cameras:
+            self._snapshot_extra(native, max_age)
+        return self._to_rgb(frame, native)
+
+    def _to_rgb(self, frame_bgr, native):
+        frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
         if native:
             return frame_rgb
         return cv2.resize(frame_rgb, (self.image_size, self.image_size))
+
+    def _snapshot_extra(self, native, max_age):
+        """Take every extra camera's newest frame for the next step()'s info."""
+        snap = {}
+        for name, cam in self.extra_cameras.items():
+            frame, age, latency = cam.latest()
+            total = age + (latency if np.isfinite(latency) else 0.0)
+            if frame is None:
+                self.get_logger().warning(f"No frame from extra camera '{name}'", throttle_duration_sec=5.0)
+            elif total > max_age:
+                self.get_logger().warning(
+                    f"Extra camera '{name}' frame is {total * 1000:.0f} ms old "
+                    f"({age * 1000:.0f} here + {latency * 1000:.0f} transport)",
+                    throttle_duration_sec=5.0)
+            snap[name] = (None if frame is None else self._to_rgb(frame, native), age, latency)
+        with self._extra_lock:
+            self._extra_snapshot = snap
 
     def _get_observation(self):
         pos = self._ee_position()

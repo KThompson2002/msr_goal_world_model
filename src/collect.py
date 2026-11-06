@@ -42,9 +42,9 @@ import yaml
 from tqdm import tqdm
 
 from src.data_gen.scan_plan import (
-    GRIPPER_SETTLE_SEC,
     build_set_actions,
     scan_cfg_with_defaults,
+    set_gripper_state,
     set_theta_deg,
 )
 from src.episode_store import EpisodeLibrary
@@ -74,8 +74,12 @@ def recording_meta(env, hw_cfg, period, frame):
         'max_speed': float(env.action_space.high[0]),
         'action_dim': action_dim,
         'action_fields': fields,
+        # What the gripper component means; irrelevant (latch) without one
+        'gripper_mode': getattr(env, 'gripper_mode', 'latch') if action_dim == 3 else 'latch',
         'camera': hw_cfg.get('camera'),
         'resolution': [int(frame.shape[0]), int(frame.shape[1])],
+        # {name: ROS topic}; their frames are images_<name> etc. in each episode
+        **({'extra_cameras': dict(hw_cfg['extra_cameras'])} if hw_cfg.get('extra_cameras') else {}),
     }
 
 
@@ -212,10 +216,7 @@ def main():
                 if action_dim == 3:
                     # Homing reopens the gripper: set this set's state first so no
                     # frame shows it mid-motion
-                    pre = np.zeros(action_dim, dtype=np.float32)
-                    pre[2] = plan[0][2]
-                    env.step(pre)
-                    time.sleep(GRIPPER_SETTLE_SEC)
+                    set_gripper_state(env, plan[0][2], action_dim, hw_cfg)
             elif args.source == 'random':
                 policy = lambda k: env.action_space.sample()  # noqa: E731
 

@@ -32,7 +32,7 @@ import yaml
 
 from src.collect import PLANE_FIELDS, load_config
 from src.dataset import library_path
-from src.episode_store import MUST_MATCH, EpisodeLibrary
+from src.episode_store import MUST_MATCH, EpisodeLibrary, extra_info, extra_names
 from src.state_log import split_segments
 
 
@@ -49,8 +49,10 @@ def recording_from_config(config, log):
         'max_speed': float(np.float32(hw.get('max_speed', 0.05))),
         'action_dim': action_dim,
         'action_fields': list(PLANE_FIELDS[plane]) + (['gripper'] if action_dim == 3 else []),
+        'gripper_mode': hw.get('gripper_mode', 'latch') if action_dim == 3 else 'latch',
         'camera': hw.get('camera'),
         'resolution': [int(log['images'].shape[1]), int(log['images'].shape[2])],
+        **({'extra_cameras': dict(hw['extra_cameras'])} if hw.get('extra_cameras') else {}),
     }
 
 
@@ -104,6 +106,7 @@ def main():
     ranges = split_segments(log, recording['control_period'], args.max_gap)
     images, ee_pos, action = log['images'], log['ee_pos'], log['action']
     t, gripper, finger = log['t'], log['gripper_target'], log['finger']
+    cams = extra_names(log)   # extra camera frames (e.g. wrist) are carried over as-is
     kept, skipped, frames = 0, 0, 0
     for start, end in ranges:
         phase = log['phase'][start]
@@ -114,7 +117,8 @@ def main():
                             first_step=int(log['step'][start]), state_log=str(log_path))
         for i in range(start, end):
             rec.add(images[i].numpy(), ee_pos[i].numpy(), action[i].numpy(), t=float(t[i]),
-                    info={'gripper_target': int(gripper[i]), 'finger': float(finger[i])})
+                    info={'gripper_target': int(gripper[i]), 'finger': float(finger[i]),
+                          **extra_info(log, i, cams)})
         entry = rec.end()
         kept += 1
         frames += end - start

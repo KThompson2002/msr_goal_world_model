@@ -54,6 +54,33 @@ def uses_ros(hw_cfg):
     return (hw_cfg or {}).get('robot', 'wx200') != 'remote'
 
 
+def encode_png(frame_rgb):
+    """RGB frame -> PNG bytes (lossless, several times smaller than raw), None stays None."""
+    if frame_rgb is None:
+        return None
+    import cv2
+    ok, buf = cv2.imencode('.png', cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR))
+    if not ok:
+        raise RuntimeError('PNG encoding of a camera frame failed')
+    return buf.tobytes()
+
+
+def decode_png(png):
+    """Inverse of :func:`encode_png`."""
+    if png is None:
+        return None
+    import cv2
+    frame = cv2.imdecode(np.frombuffer(png, dtype=np.uint8), cv2.IMREAD_COLOR)
+    return cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+
+
+def map_extra_frames(info, fn):
+    """Apply ``fn`` to every frame in ``info['extra_frames']`` (in place; no-op without it)."""
+    if info and info.get('extra_frames'):
+        info['extra_frames'] = {n: fn(f) for n, f in info['extra_frames'].items()}
+    return info
+
+
 def make_hardware_env(hw_cfg=None):
     """
     Build the hardware env from a config's ``hardware:`` block.
@@ -116,6 +143,7 @@ class RemoteHardwareEnv:
         self.max_hold = spec['max_hold']
         self.plane = spec['plane']
         self.gripper = spec.get('gripper', False)
+        self.gripper_mode = spec.get('gripper_mode', 'latch')    # older env servers are latch
         self.action_space = type('', (), {})()
         self.action_space.low = np.asarray(spec['low'], dtype=np.float32)
         self.action_space.high = np.asarray(spec['high'], dtype=np.float32)
@@ -124,7 +152,8 @@ class RemoteHardwareEnv:
         self.action_space.sample = lambda: np.random.uniform(
             self.action_space.low, self.action_space.high).astype(np.float32)
         self._logger.info(f'connected to env server at {host}:{port} '
-                          f'({self.plane} plane, max_hold={self.max_hold}s, gripper={self.gripper})')
+                          f'({self.plane} plane, max_hold={self.max_hold}s, gripper={self.gripper}'
+                          f'{f" ({self.gripper_mode})" if self.gripper else ""})')
 
     def _connect(self, timeout):
         deadline = time.time() + timeout
@@ -159,10 +188,14 @@ class RemoteHardwareEnv:
         return self._call('reset', timeout=60.0)
 
     def step(self, action=None):
-        """Start ``action`` on the robot; it runs until the next ``step``. None just reports."""
+        """
+        Start ``action`` on the robot; it runs until the next ``step``. None just
+        reports. Extra camera frames in ``info`` arrive PNG-encoded and are decoded here.
+        """
         if action is not None:
             action = np.asarray(action, dtype=np.float32)
-        return self._call('step', timeout=10.0, action=action)
+        obs, reward, done, truncated, info = self._call('step', timeout=10.0, action=action)
+        return obs, reward, done, truncated, map_extra_frames(info, decode_png)
 
     def render(self, native=False):
         """
@@ -171,12 +204,7 @@ class RemoteHardwareEnv:
         """
         if not native:
             return self._call('render', timeout=10.0)
-        png = self._call('render', timeout=10.0, native=True)
-        if png is None:
-            return None
-        import cv2
-        frame = cv2.imdecode(np.frombuffer(png, dtype=np.uint8), cv2.IMREAD_COLOR)
-        return cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        return decode_png(self._call('render', timeout=10.0, native=True))
 
     def set_mode(self, mode):
         """``'policy'`` or ``'teleop'`` (see ``StretchHardwareEnv.set_mode``)."""

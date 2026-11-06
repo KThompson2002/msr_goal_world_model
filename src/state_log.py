@@ -20,6 +20,10 @@ Enabled with ``hardware.log_states: True``. Saved as a dict of tensors::
     finger   (N,) float32          measured joint_gripper_finger_left position (NaN if unknown)
     phase    list[str]             'scan' | 'rollout' | 'teleop'
 
+plus, with ``hardware.extra_cameras``, ``images_<name>``, ``valid_<name>``,
+``frame_age_<name>`` and ``latency_<name>`` per extra camera, as in the
+episode library (see ``src/episode_store.py``). Logs without them still load.
+
 In teleop the action for a frame is only known once its period ends, so the
 caller adds the record with a placeholder and fills it in with
 :meth:`set_last_action`.
@@ -30,6 +34,8 @@ from pathlib import Path
 
 import numpy as np
 import torch
+
+from src.episode_store import extra_info, extra_names, extra_record, stack_extra
 
 
 def log_states_enabled(hw_cfg):
@@ -76,6 +82,7 @@ class StateLog:
             'gripper_target': int(info.get('gripper_target', 0)),
             'finger': float(info.get('finger', np.nan)),
             'phase': phase,
+            'extra': extra_record(info),
         })
 
     def set_last_action(self, action):
@@ -93,6 +100,7 @@ class StateLog:
         """Read back a log written by :meth:`save` (to keep appending to it after a resume)."""
         d = torch.load(path, weights_only=False)
         log = cls()
+        names = extra_names(d)
         for i in range(len(d['phase'])):
             log.records.append({
                 'image': d['images'][i].numpy(),
@@ -105,6 +113,7 @@ class StateLog:
                 'gripper_target': int(d['gripper_target'][i]),
                 'finger': float(d['finger'][i]),
                 'phase': d['phase'][i],
+                'extra': extra_record(extra_info(d, i, names)),
             })
         return log
 
@@ -126,4 +135,5 @@ class StateLog:
             'gripper_target': torch.tensor([x['gripper_target'] for x in r], dtype=torch.int64),
             'finger': torch.tensor([x['finger'] for x in r], dtype=torch.float32),
             'phase': [x['phase'] for x in r],
+            **{k: torch.from_numpy(v) for k, v in stack_extra([x['extra'] for x in r]).items()},
         }, path)

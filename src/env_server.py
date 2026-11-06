@@ -20,14 +20,14 @@ import traceback
 from multiprocessing.connection import Listener
 from pathlib import Path
 
-import cv2
 import numpy as np
 import rclpy
 import yaml
 from rclpy.signals import SignalHandlerOptions
 
 from src.hardware_env import StretchHardwareEnv
-from src.remote_env import DEFAULT_HOST, DEFAULT_PORT, REMOTE_KEYS, TRAINER_KEYS, get_authkey
+from src.remote_env import (DEFAULT_HOST, DEFAULT_PORT, REMOTE_KEYS, TRAINER_KEYS, encode_png,
+                            get_authkey, map_extra_frames)
 
 CONFIG_PATH = Path(__file__).parent.parent / "config"
 
@@ -39,6 +39,7 @@ def _spec(env):
         'max_hold': env.max_hold,
         'plane': env.plane,
         'gripper': env.gripper,
+        'gripper_mode': env.gripper_mode,
     }
 
 
@@ -49,18 +50,15 @@ def _handle(env, method, kwargs):
         return env.reset()
     if method == 'step':
         action = kwargs.get('action')
-        return env.step(None if action is None else np.asarray(action, dtype=np.float32))
+        obs, reward, done, truncated, info = env.step(
+            None if action is None else np.asarray(action, dtype=np.float32))
+        # Extra camera frames ride along with the step; the client decodes them
+        return obs, reward, done, truncated, map_extra_frames(info, encode_png)
     if method == 'render':
         if not kwargs.get('native', False):
             return env.render()
         # Full frames are ~1 MB raw; PNG is lossless and several times smaller
-        frame = env.render(native=True)
-        if frame is None:
-            return None
-        ok, buf = cv2.imencode('.png', cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
-        if not ok:
-            raise RuntimeError('PNG encoding of the camera frame failed')
-        return buf.tobytes()
+        return encode_png(env.render(native=True))
     if method == 'set_mode':
         return env.set_mode(kwargs['mode'])
     if method == 'wait_for_teleop':
