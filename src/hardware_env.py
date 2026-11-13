@@ -35,7 +35,8 @@ positions. There is no dwell, and ``max_hold`` stops the gripper like the arm.
 ``g`` in ``info['action']`` is the commanded value (clipped, before the deadband,
 so the model learns the deadband the way it learns the CBF walls; teleop gives
 +-``max_speed`` or 0), and :meth:`take_applied` time-averages it like the velocities. ``reset`` opens by
-commanding open for ``gripper_settle`` s, so that must cover a full stroke.
+commanding open until the measured finger position (``/joint_states``) stops
+rising, i.e. the gripper sits at its open limit, or ``gripper_open_timeout`` s.
 
 Teleop: this node is the only publisher to cbf_filter. Run the keyboard teleop
 remapped to ``teleop_topic``::
@@ -178,23 +179,33 @@ class StretchHardwareEnv(Node):
         gripper_deadband: Fraction of ``max_speed`` around 0 where ``g`` keeps
             the current gripper target (latch) or stops the gripper (velocity);
             0 acts on any nonzero ``g``.
-        gripper_settle: Latch: seconds ``reset`` waits after reopening a closed
-            gripper. Velocity: seconds ``reset`` commands open (one full stroke).
+        gripper_settle: Latch only: seconds ``reset`` waits after reopening a
+            closed gripper.
+        gripper_open_timeout: Velocity only: longest ``reset`` keeps commanding
+            open while waiting for the finger to stop moving (it normally stops
+            well before; reaching this logs a warning).
         teleop_topic: Topic the remapped keyboard teleop publishes on.
         teleop_hold: Seconds a teleop command stays in effect without a new message.
         extra_cameras: ``{name: ROS image topic}`` of cameras whose frames are
             taken with each ``render`` and returned by the next ``step`` (see
             the module docstring). Names: lowercase letters, digits, ``_``.
+        extra_max_age: Warn when an extra camera frame is older than this (s,
+            arrival age + transport latency). Looser than the main camera's
+            0.1 s: a frame from the robot has a WiFi hop and the D405 runs at 15 fps.
     """
     AXES = {'yz': ('y', 'z'), 'xy': ('x', 'y')}
     MODES = ('policy', 'teleop')
     GRIPPER_MODES = ('latch', 'velocity')
+    # Velocity-mode reset: the gripper counts as open once the finger reading
+    # (rad) hasn't risen by more than GRIP_STALL_EPS for GRIP_STALL_S seconds
+    GRIP_STALL_EPS = 0.002
+    GRIP_STALL_S = 0.4
 
     def __init__(self, plane='yz', max_hold=0.5, max_speed=0.05, publish_hz=20.0,
                  camera='/dev/video2', image_size=64, camera_resolution=None, ready_timeout=10.0,
                  gripper=False, gripper_mode='latch', gripper_dwell=1.0, gripper_settle=1.0,
                  gripper_deadband=0.5, teleop_topic='/teleop/vel_command', teleop_hold=0.25,
-                 extra_cameras=None):
+                 extra_cameras=None, extra_max_age=0.25, gripper_open_timeout=5.0):
         super().__init__('stretch_hardware_env')
         if plane not in self.AXES:
             raise ValueError(f"plane must be 'yz' or 'xy', got '{plane}'")
@@ -210,10 +221,12 @@ class StretchHardwareEnv(Node):
         self.grip_velocity = self.gripper and gripper_mode == 'velocity'
         self.gripper_dwell = float(gripper_dwell)
         self.gripper_settle = float(gripper_settle)
+        self.gripper_open_timeout = float(gripper_open_timeout)
         if not 0.0 <= gripper_deadband < 1.0:
             raise ValueError(f'gripper_deadband must be in [0, 1), got {gripper_deadband}')
         self.grip_threshold = float(gripper_deadband) * self.max_speed   # |g| at or below keeps the target
         self.teleop_hold = float(teleop_hold)
+        self.extra_max_age = float(extra_max_age)
         self.action_dim = 3 if self.gripper else 2
 
         # Action space: in-plane EE velocity in base_link (+ gripper)
@@ -563,17 +576,7 @@ class StretchHardwareEnv(Node):
         if res is None or not res.success:
             raise RuntimeError(f'homing failed: {res.message if res else "no response"}')
         if self.grip_velocity:
-            # Open for a full stroke (ee_velocity stops it at the open limit). Re-set
-            # the command each tick so max_hold doesn't zero it.
-            end = time.monotonic() + self.gripper_settle
-            while time.monotonic() < end:
-                with self._lock:
-                    self._set_grip_dir(+1)
-                self._set_cmd(np.zeros(2))
-                time.sleep(0.05)
-            with self._lock:
-                self._set_grip_dir(0)
-            self._set_cmd(np.zeros(2))
+            self._open_gripper_fully()
         elif self.gripper:
             with self._lock:
                 reopened = self._request_gripper(GRIPPER_OPEN, force=True)
@@ -583,6 +586,39 @@ class StretchHardwareEnv(Node):
             with self._lock:
                 self._grip_time = -np.inf   # settled: the next flip needn't wait out the dwell
         return self._get_observation(), {}
+
+    def _open_gripper_fully(self):
+        """
+        Velocity mode: command open until the measured finger stops rising (it
+        is at ee_velocity's open limit, or the hardware's), then stop. Doesn't
+        depend on gripper_speed or how fast the motor really follows it.
+        """
+        start = time.monotonic()
+        deadline = start + self.gripper_open_timeout
+        best, best_time = -np.inf, start   # highest finger reading, and when it was reached
+        stalled = False
+        while time.monotonic() < deadline:
+            # Re-set the command each tick so max_hold doesn't zero it
+            with self._lock:
+                self._set_grip_dir(+1)
+            self._set_cmd(np.zeros(2))
+            time.sleep(0.05)
+            now, finger = time.monotonic(), self._finger
+            if np.isfinite(finger) and finger > best + self.GRIP_STALL_EPS:
+                best, best_time = finger, now
+            elif np.isfinite(best) and now - best_time >= self.GRIP_STALL_S:
+                stalled = True
+                break
+        with self._lock:
+            self._set_grip_dir(0)   # ee_velocity then holds the measured (open) position
+        self._set_cmd(np.zeros(2))
+        if not stalled:
+            why = ('no finger reading on /joint_states' if not np.isfinite(best)
+                   else f'finger still moving at {best:.3f} rad')
+            self.get_logger().warning(f'Gripper open timed out after {self.gripper_open_timeout:.1f}s '
+                                      f'({why}); it may not be fully open')
+        else:
+            self.get_logger().info(f'Gripper open: finger {best:.3f} rad after {now - start:.2f}s')
 
     def _capture_loop(self):
         """Read frames as fast as the camera delivers them; keep the newest."""
@@ -618,7 +654,7 @@ class StretchHardwareEnv(Node):
         if self.last_frame_age > max_age:
             self.get_logger().warning(f"Camera frame is {self.last_frame_age * 1000:.0f} ms old")
         if self.extra_cameras:
-            self._snapshot_extra(native, max_age)
+            self._snapshot_extra(native, self.extra_max_age)
         return self._to_rgb(frame, native)
 
     def _to_rgb(self, frame_bgr, native):

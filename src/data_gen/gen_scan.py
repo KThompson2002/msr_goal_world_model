@@ -59,6 +59,7 @@ from src.data_gen.scan_plan import (  # noqa: F401  -- re-exported for existing 
     GRIPPER_SETTLE_SEC,
     build_set_actions,
     scan_cfg_with_defaults,
+    set_gripper_state,
 )
 from src.utils import format_time
 
@@ -175,10 +176,7 @@ def generate_scan_dataset(scan_cfg, dataset_name, past_length=3, pred_length=3, 
             if action_dim == 3:
                 # Homing reopens the gripper: set this set's gripper state before
                 # the sweeps so no frame shows it mid-motion
-                pre = np.zeros(action_dim, dtype=np.float32)
-                pre[2] = plan[0][2]
-                env.step(pre)
-                time.sleep(GRIPPER_SETTLE_SEC)
+                set_gripper_state(env, plan[0][2], action_dim, hw_cfg)
             last_send = None
             for step_idx, act in enumerate(tqdm(plan, desc=f"Scan set {set_idx + 1}/{num_sets}")):
                 if last_send is not None:

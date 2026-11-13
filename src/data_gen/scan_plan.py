@@ -27,6 +27,28 @@ GRIPPER_SCHEDULES = ('open', 'closed', 'alternate_sets')
 GRIPPER_SETTLE_SEC = 1.5   # wait after setting a set's gripper state, before its sweeps
 
 
+def set_gripper_state(env, g, action_dim, hw_cfg=None, resend_sec=0.1):
+    """
+    Put the gripper in a set's state (``g`` = that set's gripper component)
+    before its sweeps, with the arm still. The command is re-sent every
+    ``resend_sec`` so ``max_hold`` doesn't cut it short: with the latched gripper
+    the repeats are no-ops (the first step sets the target), with
+    ``gripper_mode: velocity`` they keep it moving until it reaches the limit,
+    which takes up to ``hardware.gripper_settle`` (a full stroke).
+    """
+    import time   # local: the plan helpers above stay import-light
+    hw_cfg = hw_cfg or {}
+    seconds = GRIPPER_SETTLE_SEC
+    if hw_cfg.get('gripper_mode', 'latch') == 'velocity':
+        seconds = max(GRIPPER_SETTLE_SEC, float(hw_cfg.get('gripper_settle', GRIPPER_SETTLE_SEC)))
+    pre = np.zeros(action_dim, dtype=np.float32)
+    pre[2] = g
+    end = time.time() + seconds
+    while time.time() < end:
+        env.step(pre)
+        time.sleep(min(resend_sec, max(0.0, end - time.time())))
+
+
 def scan_cfg_with_defaults(scan_cfg):
     """The config's ``scan:`` block over :data:`DEFAULT_SCAN_CFG` (unknown keys dropped)."""
     return {**DEFAULT_SCAN_CFG,

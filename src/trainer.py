@@ -1241,7 +1241,9 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         After each captured frame: how close the robot is to the current goal,
         and move on to the next goal once it has stayed within the threshold for
         ``goal_reached_steps`` frames. ``frame`` ``[3, h, w]`` is the processed
-        frame just captured, ``obs`` the EE position where it was taken. Logs
+        frame just captured, ``obs`` the EE position where it was taken, ``cond``
+        its CVAE condition ``[cond]`` (``cond_state``; needed by a conditional
+        model with ``goal_reached_by: kl``). Logs
         ``(goal index, metric)`` to ``goal_log`` (metric NaN for a single goal
         or a failed EE read).
         """
@@ -1480,7 +1482,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                 # cond_buffer.append(torch.as_tensor(np.asarray(obs)[self.cond_fields], dtype=torch.float32))
                 cond_buffer.append(cond_state(self.cond_fields, obs, info['finger']))
             # self._goal_progress(frame_buffer[-1], obs)   # goal sequence: move on once this goal is reached
-            self._goal_progress(frame_buffer[-1], obs, cond_buffer[-1] if self.cond_fields else None) 
+            self._goal_progress(frame_buffer[-1], obs, cond_buffer[-1] if self.cond_fields else None)
 
             # Add sample to replay buffer
             cond_add = None

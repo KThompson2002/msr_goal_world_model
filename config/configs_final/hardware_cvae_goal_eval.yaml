@@ -66,8 +66,9 @@ closed_loop:
   closed_loop: True
   policy: hardware                  # routes to the hardware trainer + robot eval rollout
   hardware: True
-  objective: goal                   # pixel | informative | maxdyn | goal
+  objective: goal                   # pixel | informative | maxdyn | goal | goal_mse (one-step decoded pixel MSE to the decoded goal)
   goal_path: cup_up                 # data/goals/cup_up.npz (a bare name), or a path from the repo root
+  goal_next_step: False             # True: goal KL after the first planned action only (t+1); False: mean over plan_horizon
   eval_num_rollout_steps: 60        # 60 x 0.333 s = 20 s on the robot
   epochs_warmup: 0
   num_batches: 100                  # unused in eval; read at startup
