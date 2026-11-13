@@ -1,0 +1,78 @@
+# Offline training of the two-camera CVAE world model (main + wrist) on an
+# episode library recorded with hardware.extra_cameras, no robot. Same model and
+# loss settings as hardware_cvae_yz_12 otherwise. Saves to runs/hardware/hardware_multiview_<seed>.
+#
+# Each frame is the main and wrist RGB images stacked in channels. Per view: a CNN
+# and an MLP that sees the condition; the embeddings are concatenated into the
+# posterior. The decoder is a shared FC trunk on [z ‖ c], then per view an FC
+# head and a deconv stack (src/model/multiview.py, src/multiview_dataset.py).
+#
+# Only offline training is supported with extra views for now: the robot control
+# loop, replay_log, goals and the eval videos still assume one camera.
+# Config
+seed: 0
+# Encoder/Decoder
+vae:
+  enc_latent_size: 256              # split evenly over the views (128 each)
+  enc_kernel_size: 3
+  dec_kernel_size: 4
+  stride: 2
+  pad: 1
+  conditional: True                 # CVAE on the measured EE position
+  cond_fields: [1, 2, 3]            # indices into [x, y, z, finger]: y, z, finger
+  cond_normalize: False             # False: raw base_link metres | True: map [cond_low, cond_high] to [-1, 1]
+  cond_low: [-0.9, 0.825]           # CBF box (y, z), only read with cond_normalize
+  cond_high: [-0.4, 1.3]
+  views: [main, wrist]              # main = the library's images; wrist = its images_wrist
+  cond_per_head: False              # True: also append the condition to each decoder view head
+# Loss hyperparams
+loss:
+  loss_type: rssm
+  image_loss: mse                   # Image reconstruction loss type: mse | nll
+  recon_mult: !!float 1e3           # MSE Reconstruction loss multiplier
+  beta: !!float 7e-5                # Standard Gaussian KL multiplier
+  lambda: !!float 1e-3              # Transition KL multiplier
+  kld_anneal_mode: linear           # Beta annealing mode: const | linear
+# Transition model hyperparams
+trans:
+  stochastic_size: 32               # Stochastic state model latent dim
+  deterministic_size: 256           # Deterministic state model latent dim
+  past_length: 3                    # Length of image history passed into encoder
+  pred_length: 4                    # Length of image prediction horizon
+  alpha: !!float 8e-5               # Learning rate
+  weight_decay: !!float 1e-4        # Adam optimizer weight decay
+  control_size: 3                   # [dy, dz, gripper]
+data:
+  libraries:
+    - name: stretch_yz_3hz_v8       # the only library with wrist frames so far
+  image_size: 64                    # both views are resized to this
+  crop: null                        # main camera only
+  view_crop:                        # per extra view, in its native pixels (wrist is 480x848)
+    wrist: null
+  interpolation: linear
+  frame_skip: 1
+  test_fraction: 0.0
+# Training settings
+train:
+  dataset: hardware_stretch_yz_3hz_v8   # Run name only with a data: block (leading 'hardware' token is the env name)
+  batch_size: 128
+  num_epochs: 100
+  device: cuda:0
+  render: False
+  save: True
+  eval: True                        # Builds the evaluator only; there is no robot eval offline
+  plot_freq: 10000
+  train_ratio: 0.9
+  eval_only: False
+closed_loop:
+  closed_loop: True
+  policy: hardware_offline          # hardware trainer's gradient step on recorded data; no robot
+  num_batches: 100                  # gradient steps per epoch (batch_size windows each)
+  num_rollout_steps: 100            # unused offline; read by the startup banner
+  buffer_capacity: 2000             # unused offline (buffer is sized to the data); read by the banner
+# Only read for the data check: the library must step at control_period and
+# record the gripper in the same mode
+hardware:
+  control_period: 0.25
+  image_size: 64
+  gripper_mode: velocity

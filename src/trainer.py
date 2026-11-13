@@ -1583,10 +1583,11 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         # Compute average model loss
         avg_model_loss = total_model_loss / (self.batch_size*self.num_batches)
         fig, ax = plt.subplots(2, 1, figsize=(6, 8))
-        ax[0].imshow(cv2.cvtColor(train_return['x_pred'][0,0].permute(1,2,0).detach().cpu().to(torch.float32).numpy(), cv2.COLOR_BGR2RGB))
+        # [:3]: the main camera (multi-camera frames stack the views in channels)
+        ax[0].imshow(cv2.cvtColor(train_return['x_pred'][0,0][:3].permute(1,2,0).detach().cpu().to(torch.float32).numpy(), cv2.COLOR_BGR2RGB))
         ax[0].set_title("Model Prediction")
         ax[1].set_title("Ground Truth")
-        ax[1].imshow(cv2.cvtColor(train_return['x_next'][0,-1].permute(1,2,0).cpu().numpy(), cv2.COLOR_BGR2RGB))
+        ax[1].imshow(cv2.cvtColor(train_return['x_next'][0,-1][:3].permute(1,2,0).cpu().numpy(), cv2.COLOR_BGR2RGB))
         run_path = Path(self.config['run_path'])
         run_path.mkdir(parents=True, exist_ok=True)
         fig.savefig(run_path / "train_pred.png")

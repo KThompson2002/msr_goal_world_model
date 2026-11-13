@@ -23,7 +23,9 @@ import torch
 import yaml
 
 from src.dataset import E2CDataset, SequenceDataset
+from src.model.multiview import MultiViewRSSME2C
 from src.model.rssm import RSSME2C
+from src.multiview_dataset import MultiViewSequenceDataset, check_views, config_views
 from src.trainer import (
     ClosedLoopHardwareTrainer,
     ClosedLoopInformativeTrainer,
@@ -78,7 +80,10 @@ def _check_conditional(config):
 def _build_model(config, device):
     """Instantiate the RSSM world model from config."""
     vae = config['vae']
-    return RSSME2C(
+    views = config_views(config)
+    # Extra cameras (vae.views): same model with a per-view encoder/decoder
+    multiview = {'views': views, 'cond_per_head': vae.get('cond_per_head', False)} if len(views) > 1 else {}
+    return (MultiViewRSSME2C if multiview else RSSME2C)(
         enc_latent_size=config['vae']['enc_latent_size'],
         stochastic_size=config['trans']['stochastic_size'],
         deterministic_size=config['trans']['deterministic_size'],
@@ -95,6 +100,7 @@ def _build_model(config, device):
         cond_normalize=vae.get('cond_normalize', False),
         cond_low=vae.get('cond_low'),
         cond_high=vae.get('cond_high'),
+        **multiview,
     )
 
 
@@ -154,6 +160,7 @@ def main():
     config_name = args.config
     config = _load_config(config_name)
     _check_conditional(config)
+    check_views(config)
     set_seed(config.get('seed', 0))
     config_save = copy.deepcopy(config)
 
@@ -192,7 +199,8 @@ def main():
     # with a data: block, otherwise the pre-windowed train.dataset file
     if 'data' in config:
         print(f"Loading episode libraries: {[l if isinstance(l, str) else l['name'] for l in config['data']['libraries']]}\n")
-        dataset = SequenceDataset(config)
+        dataset_cls = MultiViewSequenceDataset if len(config_views(config)) > 1 else SequenceDataset
+        dataset = dataset_cls(config)
     else:
         print(f"Loading dataset: {config['train']['dataset']}\n")
         dataset = E2CDataset(config)
