@@ -478,7 +478,7 @@ class Evaluator():
                 true_frames.append(process_image(raw, self.dataset_name, downscale=False).permute(2, 0, 1))
                 recon_frames.append(x_recon.detach().cpu())
                 pred_sequences.append(x_recon_next)
-                trainer._goal_progress(frame_buffer[-1], obs)   # did frame k reach its goal?
+                trainer._goal_progress(frame_buffer[-1], obs, cond_buffer[-1] if fields else None)   # did frame k reach its goal?
         except KeyboardInterrupt:
             if not teleop:
                 raise

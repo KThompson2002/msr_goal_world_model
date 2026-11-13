@@ -1203,9 +1203,13 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
             raise ValueError(f'goal {goal_file.name} preprocesses to {tuple(g.shape[1:])}, '
                              f'model expects {tuple(self.in_image_shape[1:])}')
         pos = '' if ee_pos is None else f", EE [{', '.join(f'{v:.3f}' for v in ee_pos)}]"
-        if 3 in self.cond_fields and finger is None:
+        # if 3 in self.cond_fields and finger is None:
+        #     raise ValueError(f'goal {goal_file.name} has no finger reading, but vae.cond_fields uses the '
+        #                     f'finger; re-make it with src/make_goal.py')
+        if 3 in self.cond_fields and (finger is None or not np.isfinite(finger)):
             raise ValueError(f'goal {goal_file.name} has no finger reading, but vae.cond_fields uses the '
                             f'finger; re-make it with src/make_goal.py')
+
         print(f"[goal] loaded {goal_file.name}{pos}")
         return {'name': goal_file.stem, 'image': g, 'ee_pos': ee_pos, 'finger': finger}
 
@@ -1232,7 +1236,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
             self._set_goal(0)
             self.goal_log = []
 
-    def _goal_progress(self, frame, obs):
+    def _goal_progress(self, frame, obs, cond=None):
         """
         After each captured frame: how close the robot is to the current goal,
         and move on to the next goal once it has stayed within the threshold for
@@ -1253,7 +1257,8 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
             else:
                 c = None
                 if self.model.cond_size:
-                    c = torch.as_tensor(obs[self.cond_fields], device=self.device)[None, None]
+                    # c = torch.as_tensor(obs[self.cond_fields], device=self.device)[None, None]
+                    c = torch.as_tensor(cond, dtype=torch.float32, device=self.device)[None, None]
                 with torch.no_grad():
                     mu, log_var, _ = self.model.encode_posterior(frame[None, None].to(self.device), cond=c)
                     metric = self._kl_diag_gaussian(mu[:, -1].float(), log_var[:, -1].float(),
@@ -1474,7 +1479,8 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                 # obs: EE position read as this action starts, i.e. where img was taken
                 # cond_buffer.append(torch.as_tensor(np.asarray(obs)[self.cond_fields], dtype=torch.float32))
                 cond_buffer.append(cond_state(self.cond_fields, obs, info['finger']))
-            self._goal_progress(frame_buffer[-1], obs)   # goal sequence: move on once this goal is reached
+            # self._goal_progress(frame_buffer[-1], obs)   # goal sequence: move on once this goal is reached
+            self._goal_progress(frame_buffer[-1], obs, cond_buffer[-1] if self.cond_fields else None) 
 
             # Add sample to replay buffer
             cond_add = None

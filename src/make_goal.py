@@ -59,7 +59,8 @@ def from_library(name, episode, step):
               'its images may lag ee_pos.')
     meta = {'source': 'library', 'library': name, 'episode': episode, 'file': entry['file'],
             'step': step, 'recording': library.recording}
-    return data['images'][step], data['ee_pos'][step], meta
+    finger = float(data['finger'][step]) if 'finger' in data else float('nan')
+    return data['images'][step], data['ee_pos'][step], finger, meta
 
 
 @contextmanager
@@ -104,10 +105,13 @@ def from_live(config_name, local, home):
         env.set_mode('policy')   # stops the arm
         time.sleep(SETTLE_SEC)
         image = env.render(native=True)
-        ee_pos = env.step(None)[0]
+        # ee_pos = env.step(None)[0]
+        obs, _, _, _, info = env.step(None)
+        ee_pos, finger = obs, float((info or {}).get('finger', np.nan))
+
         if image is None:
             raise RuntimeError('Could not read a frame from the camera')
-        return image, ee_pos, live_meta(env, hw_cfg, config_name, image)
+        return image, ee_pos, finger, live_meta(env, hw_cfg, config_name, image)
 
 
 def stream_live(config_name, local, home, every, count, out_dir):
@@ -133,13 +137,17 @@ def stream_live(config_name, local, home, every, count, out_dir):
                     time.sleep(max(0.0, tick + every - time.time()))
                 tick = time.time()
                 image = env.render(native=True)
-                ee_pos = np.asarray(env.step(None)[0], dtype=np.float32).reshape(3)
+                # ee_pos = np.asarray(env.step(None)[0], dtype=np.float32).reshape(3)
+                obs, _, _, _, info = env.step(None)
+                ee_pos = np.asarray(obs, dtype=np.float32).reshape(3)
+                finger = float((info or {}).get('finger', np.nan))
                 if image is None or not np.any(ee_pos):
                     print(f'  t {tick - t0:5.1f}s: no frame or EE position (failed TF read); skipped')
                     continue
                 meta = live_meta(env, hw_cfg, config_name, image, source='live_stream')
                 meta.update(index=saved, t=round(tick - t0, 3))
-                save_goal(out_dir / f'{saved:03d}.npz', image, ee_pos, meta)
+                # save_goal(out_dir / f'{saved:03d}.npz', image, ee_pos, meta)
+                save_goal(out_dir / f'{saved:03d}.npz', image, ee_pos, finger, meta)
                 saved += 1
         except KeyboardInterrupt:
             pass
@@ -148,15 +156,19 @@ def stream_live(config_name, local, home, every, count, out_dir):
         print(f'Saved {saved} goals to {out_dir}')
 
 
-def save_goal(out, image, ee_pos, meta):
+def save_goal(out, image, ee_pos, finger, meta):
     """Write one goal (``.npz``) and its ``.png`` preview."""
     meta['created'] = datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
     out.parent.mkdir(parents=True, exist_ok=True)   # --name <sequence>/<NN_name> makes a goal sequence directory
+    # np.savez_compressed(out, image=np.asarray(image, dtype=np.uint8), ee_pos=ee_pos,
+    #                     meta=np.array(json.dumps(meta)))
     np.savez_compressed(out, image=np.asarray(image, dtype=np.uint8), ee_pos=ee_pos,
-                        meta=np.array(json.dumps(meta)))
+                        finger=np.float32(finger), meta=np.array(json.dumps(meta)))
     cv2.imwrite(str(out.with_suffix('.png')), cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
+    # print(f'Saved {out} ({image.shape[1]}x{image.shape[0]}, '
+    #       f'ee_pos [{", ".join(f"{v:.3f}" for v in ee_pos)}])  and a .png preview')
     print(f'Saved {out} ({image.shape[1]}x{image.shape[0]}, '
-          f'ee_pos [{", ".join(f"{v:.3f}" for v in ee_pos)}]) and a .png preview')
+          f'ee_pos [{", ".join(f"{v:.3f}" for v in ee_pos)}], finger {finger:.3f}) and a .png preview')
 
 
 def main():
@@ -199,13 +211,15 @@ def main():
         parser.error(f'{out} exists; use --force to overwrite')
 
     if args.live:
-        image, ee_pos, meta = from_live(args.config, args.local, home=not args.no_home)
+        image, ee_pos, finger, meta = from_live(args.config, args.local, home=not args.no_home)
+        if not np.isfinite(finger):
+            print('WARNING: no finger reading; this goal cannot be used with the finger in vae.cond_fields')
     else:
         image, ee_pos, meta = from_library(args.library, args.episode, args.step)
     ee_pos = np.asarray(ee_pos, dtype=np.float32).reshape(3)
     if not np.any(ee_pos):
         raise RuntimeError('EE position is all zeros (TF lookup failed); not saving this goal')
-    save_goal(out, image, ee_pos, meta)
+    save_goal(out, image, ee_pos, finger, meta)
 
 
 if __name__ == '__main__':
