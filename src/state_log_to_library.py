@@ -118,6 +118,7 @@ def main():
         for i in range(start, end):
             rec.add(images[i].numpy(), ee_pos[i].numpy(), action[i].numpy(), t=float(t[i]),
                     info={'gripper_target': int(gripper[i]), 'finger': float(finger[i]),
+                          'finger_effort': float(log['finger_effort'][i]) if 'finger_effort' in log else np.nan,
                           **extra_info(log, i, cams)})
         entry = rec.end()
         kept += 1

@@ -192,7 +192,7 @@ class Evaluator():
         # CVAE condition per frame_buffer frame: the measured EE position (hardware obs)
         fields = cond_fields(trainer.config)
         # cond_buffer = [torch.as_tensor(np.asarray(obs)[fields], dtype=torch.float32)] * past_len if fields else None
-        cond_buffer = [cond_state(fields, obs, info['finger'])] * past_len if fields else None
+        cond_buffer = [cond_state(fields, obs, info['finger'], info['finger_effort'])] * past_len if fields else None
 
         if closed_loop_policy in ['informative', 'maxdyn', 'pixel', 'goal']:
             trainer._init_cem_mu_sig()
@@ -242,7 +242,7 @@ class Evaluator():
                 # Position where next_render_raw was taken; step(None) only reports
                 # next_cond = torch.as_tensor(np.asarray(env.step(None)[0])[fields], dtype=torch.float32)
                 o, _, _, _, info = env.step(None)   # position where next_render_raw was taken; only reports
-                next_cond = cond_state(fields, o, info['finger'])
+                next_cond = cond_state(fields, o, info['finger'], info['finger_effort'])
 
 
 
@@ -336,7 +336,7 @@ class Evaluator():
 
         def measured(o, info):
             # return torch.as_tensor(np.asarray(o)[fields], dtype=torch.float32)
-            return cond_state(fields, o, info['finger'])
+            return cond_state(fields, o, info['finger'], info['finger_effort'])
 
         model.eval()
         obs, _ = env.reset()

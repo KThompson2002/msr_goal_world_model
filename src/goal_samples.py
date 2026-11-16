@@ -109,6 +109,7 @@ def plot_goal(model, cfg, data_cfg, goal_file, args, out):
     with np.load(goal_file) as g:
         raw, ee_pos = g['image'], g['ee_pos'].astype(np.float32)
         finger = float(g['finger']) if 'finger' in g.files else np.nan
+        effort = float(g['finger_effort']) if 'finger_effort' in g.files else np.nan
         missing =[v for v in extra_cfgs if f'image_{v}' not in g.files]
         if missing:
             raise ValueError(f'goal {goal_file.name} has no {missing} image, but the model uses those '
@@ -116,7 +117,7 @@ def plot_goal(model, cfg, data_cfg, goal_file, args, out):
         extras = {v: g[f'image_{v}'] for v in extra_cfgs}
     x = stack_views(preprocess(raw, data_cfg), extras, extra_cfgs)[None, None].to(device)   # [1, 1, 3V, h, w]
     # As the trainer's _set_goal: fields of [x, y, z, finger] (cond_fields may include the finger)
-    c = cond_state(cond_fields(cfg), ee_pos, finger).to(device)[None] if model.cond_size else None
+    c = cond_state(cond_fields(cfg), ee_pos, finger, effort).to(device)[None] if model.cond_size else None
 
     mu, log_var, _ = model.encode_posterior(x, cond=None if c is None else c[:, None])
     mu, log_var = mu[:, -1], log_var[:, -1]                                     # [1, Z], as _encode_goal

@@ -67,7 +67,7 @@ def set_seed(seed: int = 42):
 
 def cond_fields(config):
     """
-    Indices into the measured EE position ``[x, y, z]`` (base_link, m) that
+    Indices into ``[x, y, z, finger, effort]`` (see :func:`cond_state`) that
     condition the CVAE, from the ``vae:`` block; empty when ``vae.conditional``
     is off. Defaults to ``[1, 2]`` (y, z: the yz plane).
     """
@@ -90,11 +90,13 @@ def wrapped_angle_error(pred, true):
     return (diff + math.pi) % (2 * math.pi) - math.pi
 
 
-def cond_state(fields, ee_pos, finger):
-    """Establish condition state"""
+def cond_state(fields, ee_pos, finger, effort=np.nan):
+    """Condition state: ``fields`` of ``[x, y, z, finger, effort]``. Effort (gripper,
+    ~% of max current, negative closing) is mapped 0..-40 -> 0..1; the rest stay raw."""
     ee_pos = np.asarray(ee_pos, dtype=np.float32)
     finger = np.asarray(finger, dtype=np.float32)
-    state = np.concatenate([ee_pos, finger[..., None]], axis=-1)
+    effort = np.broadcast_to(np.clip(np.asarray(effort, dtype=np.float32) / -40.0, 0.0, 1.0), finger.shape)
+    state = np.concatenate([ee_pos, finger[..., None], effort[..., None]], axis=-1)
     # Protect from failed reading
     state[~ee_pos.any(axis=-1)] = 0.0
     return torch.from_numpy(state[..., fields])

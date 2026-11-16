@@ -1210,13 +1210,14 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         With extra cameras (``vae.views``) the goal needs each one's ``image_<view>``
         (``src/make_goal.py``), stacked after the main image like a model frame.
         """
-        ee_pos, finger = None, None
+        ee_pos, finger, effort = None, None, np.nan
         extra_cfgs = view_data_cfgs(self.config)   # empty for a single camera
         extras = {}
         if goal_file.suffix == '.npz':
             with np.load(goal_file) as goal:
                 raw, ee_pos = goal['image'], goal['ee_pos'].astype(np.float32)
                 finger = float(goal['finger']) if 'finger' in goal.files else None
+                effort = float(goal['finger_effort']) if 'finger_effort' in goal.files else np.nan
                 missing = [v for v in extra_cfgs if f'image_{v}' not in goal.files]
                 if missing:
                     raise ValueError(f'goal {goal_file.name} has no {missing} image, but the model uses '
@@ -1244,9 +1245,12 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         if 3 in self.cond_fields and (finger is None or not np.isfinite(finger)):
             raise ValueError(f'goal {goal_file.name} has no finger reading, but vae.cond_fields uses the '
                             f'finger; re-make it with src/make_goal.py')
+        if 4 in self.cond_fields and not np.isfinite(effort):
+            raise ValueError(f'goal {goal_file.name} has no finger effort reading, but vae.cond_fields uses '
+                             f'the effort; re-make it with src/make_goal.py')
 
         print(f"[goal] loaded {goal_file.name}{pos}")
-        return {'name': goal_file.stem, 'image': g, 'ee_pos': ee_pos, 'finger': finger}
+        return {'name': goal_file.stem, 'image': g, 'ee_pos': ee_pos, 'finger': finger, 'effort': effort}
 
     def _set_goal(self, i):
         """Make goal ``i`` of the sequence the planner's target."""
@@ -1262,7 +1266,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
             # The goal's own measured position: (image, position) as captured together
             # self._goal_c = torch.as_tensor(self.goal_ee_pos[self.cond_fields], dtype=torch.float32,
             #                                device=self.device)[None]            # [1, cond]
-            self._goal_c = cond_state(self.cond_fields, goal['ee_pos'], finger).to(self.device)[None]
+            self._goal_c = cond_state(self.cond_fields, goal['ee_pos'], finger, goal['effort']).to(self.device)[None]
         self._encode_goal(self._goal_c)
 
     def reset_goal_sequence(self):
@@ -1532,7 +1536,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
             if self.cond_fields:
                 # obs: EE position read as this action starts, i.e. where img was taken
                 # cond_buffer.append(torch.as_tensor(np.asarray(obs)[self.cond_fields], dtype=torch.float32))
-                cond_buffer.append(cond_state(self.cond_fields, obs, info['finger']))
+                cond_buffer.append(cond_state(self.cond_fields, obs, info['finger'], info['finger_effort']))
             # self._goal_progress(frame_buffer[-1], obs)   # goal sequence: move on once this goal is reached
             self._goal_progress(frame_buffer[-1], obs, cond_buffer[-1] if self.cond_fields else None)
 
@@ -1803,10 +1807,12 @@ class HardwareOfflineTrainer(ClosedLoopHardwareTrainer):
             actions = self.log['action'][start:end, :self.model.control_size].float()
             # ee = self.log['ee_pos'][start:end][:, self.cond_fields].float() if self.cond_fields else None
             ee = (cond_state(self.cond_fields, self.log['ee_pos'][start:end].numpy(),
-                               self.log['finger'][start:end].numpy()) if self.cond_fields else None)
+                               self.log['finger'][start:end].numpy(),
+                               self.log['finger_effort'][start:end].numpy() if 'finger_effort' in self.log
+                               else np.nan) if self.cond_fields else None)
             for s in range(end - start - (P + F) + 1):
                 cond = ee[s:s + P] if ee is not None else None
-                if cond is not None and not (cond != 0).any(dim=-1).all():
+                if cond is not None and not ((cond != 0).any(dim=-1) & torch.isfinite(cond).all(dim=-1)).all():
                     continue
                 if not valid[s:s + P + F].all():
                     continue

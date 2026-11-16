@@ -163,7 +163,8 @@ class SequenceDataset(torch.utils.data.Dataset):
             print(f'[SequenceDataset] {too_short} episodes shorter than {span} frames give no windows')
         if self.conditional:
             # A failed TF lookup recorded ee_pos as all zeros: no condition for that frame
-            valid = [(p != 0).any(dim=-1) for p in self.ee_pos]
+            # NaN: a reading the library lacks (e.g. no finger effort recorded)
+            valid = [(p != 0).any(dim=-1) & torch.isfinite(p).all(dim=-1) for p in self.ee_pos]
             n = len(self.index)
             self.index = [(e, s) for e, s in self.index if valid[e][s:s + self.past_length].all()]
             if len(self.index) < n:
@@ -218,7 +219,8 @@ class SequenceDataset(torch.utils.data.Dataset):
             if self.conditional:
                 # Position at each kept frame (read as its action started), not averaged
                 # self.ee_pos.append(torch.from_numpy(ep['ee_pos'][::k][:, self.cond_fields].astype(np.float32)))
-                state = cond_state(self.cond_fields, ep['ee_pos'][::k], ep['finger'][::k])
+                effort = ep['finger_effort'][::k] if 'finger_effort' in ep else np.nan
+                state = cond_state(self.cond_fields, ep['ee_pos'][::k], ep['finger'][::k], effort)
                 self.ee_pos.append(state)
 
             self.episodes.append({'library': lib_cfg['name'], 'position': i, **entry})
