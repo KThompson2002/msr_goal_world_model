@@ -917,6 +917,7 @@ import cv2
 # ROS-free: rclpy is imported only when the configured env runs ROS in-process
 from src.remote_env import control_period, make_hardware_env, uses_ros
 from src.state_log import StateLog, log_states_enabled, split_segments
+from src.multiview_dataset import config_views, stack_views, view_data_cfgs
 class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
     """
     Closed-loop trainer for real-world hardware experiments that selects actions
@@ -1026,9 +1027,10 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         # Pre-populate replay buffer with hardware dataset
         # Buffers for saving dataset from pre-populate
         # predefine buffer size for computational efficiency
-        self.data_prev = torch.zeros((self.num_rollout_steps * self.num_epochs, self.past_length, 3, *self.in_image_shape[1:]), dtype=torch.float32)
+        # out_image_shape[0]: 3 per camera view (vae.views)
+        self.data_prev = torch.zeros((self.num_rollout_steps * self.num_epochs, self.past_length, self.out_image_shape[0], *self.in_image_shape[1:]), dtype=torch.float32)
         self.data_act = torch.zeros((self.num_rollout_steps * self.num_epochs, self.pred_length, self.action_dim), dtype=torch.float32)
-        self.data_next = torch.zeros((self.num_rollout_steps * self.num_epochs, self.pred_length, 3, *self.in_image_shape[1:]), dtype=torch.float32)
+        self.data_next = torch.zeros((self.num_rollout_steps * self.num_epochs, self.pred_length, self.out_image_shape[0], *self.in_image_shape[1:]), dtype=torch.float32)
         self._prepop_prev, self._prepop_next, self._prepop_act = [], [], []
         # print(f"Pre-loading replay buffer with {len(self.dataset)} samples from hardware dataset...")
         # (not on a resume: the checkpoint brings its own buffer)
@@ -1123,6 +1125,23 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
               f"{len(self.demo_episodes)} ({len(windows)} windows) to the replay buffer")
         self._demo_next += 1
 
+    def _model_frame(self, img, info):
+        """
+        Model input ``[3 * n_views, h, w]`` for a captured frame: the processed
+        ``env.render()`` image, followed with extra cameras (``vae.views``) by
+        each one's frame from the same render, which the next ``env.step``
+        returns in ``info['extra_frames']``. None when an extra camera had no frame.
+        """
+        frame = process_image(img, self.evaluator.dataset_name).permute(2, 0, 1)
+        extra = config_views(self.config)[1:]
+        if not extra:
+            return frame
+        frames = (info or {}).get('extra_frames') or {}
+        if any(frames.get(v) is None for v in extra):
+            return None
+        return torch.cat([frame] + [process_image(frames[v], self.evaluator.dataset_name).permute(2, 0, 1)
+                                    for v in extra], dim=0)
+
     GOAL_SUFFIXES = ('.npz', '.png', '.jpg', '.jpeg')
     PLANE_FIELDS = {'yz': [1, 2], 'xy': [0, 1]}   # EE [x, y, z] indices the arm moves in
 
@@ -1186,12 +1205,26 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         self._set_goal(0)
 
     def _read_goal(self, goal_file):
-        """One goal file -> ``{'name', 'image' [3, h, w], 'ee_pos' (3,) or None}``."""
+        """One goal file -> ``{'name', 'image' [3 * n_views, h, w], 'ee_pos' (3,) or None}``.
+
+        With extra cameras (``vae.views``) the goal needs each one's ``image_<view>``
+        (``src/make_goal.py``), stacked after the main image like a model frame.
+        """
         ee_pos, finger = None, None
+        extra_cfgs = view_data_cfgs(self.config)   # empty for a single camera
+        extras = {}
         if goal_file.suffix == '.npz':
             with np.load(goal_file) as goal:
                 raw, ee_pos = goal['image'], goal['ee_pos'].astype(np.float32)
                 finger = float(goal['finger']) if 'finger' in goal.files else None
+                missing = [v for v in extra_cfgs if f'image_{v}' not in goal.files]
+                if missing:
+                    raise ValueError(f'goal {goal_file.name} has no {missing} image, but the model uses '
+                                     f'those cameras (vae.views); re-make it with src/make_goal.py')
+                extras = {v: goal[f'image_{v}'] for v in extra_cfgs}
+        elif extra_cfgs:
+            raise ValueError(f'a multi-camera model needs .npz goals with every camera\'s image; '
+                             f'{goal_file.name} is an image (make goals with src/make_goal.py)')
         else:
             import imageio.v3 as iio
             raw = iio.imread(str(goal_file))[..., :3]   # drop alpha if present
@@ -1199,6 +1232,8 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                 raise ValueError(f'a conditional model needs .npz goals with their EE position; {goal_file.name} '
                                  'is an image (make goals with src/make_goal.py)')
         g = preprocess(raw, data_cfg_with_defaults(self.config.get('data')))   # [3, h, w]
+        if extra_cfgs:
+            g = stack_views(g, extras, extra_cfgs)                             # [3 * n_views, h, w]
         if tuple(g.shape[1:]) != tuple(self.in_image_shape[1:]):   # in_image_shape stacks the past in channels
             raise ValueError(f'goal {goal_file.name} preprocesses to {tuple(g.shape[1:])}, '
                              f'model expects {tuple(self.in_image_shape[1:])}')
@@ -1384,6 +1419,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         act_buffer = []
         cond_buffer = []   # measured CVAE condition of each frame in frame_buffer
         idx = 0
+        missing_extra = 0  # frames with an extra camera's frame missing (vae.views) this rollout
         ctrl_freq = []
         # self.current_epoch = epoch  # read by beta_goal() inside rollout_info_gain_decoded_batch
         mode = self._action_mode(epoch)
@@ -1469,13 +1505,29 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                 log_pending = teleop
             num_sent += 1
 
+            # Model frame: img, plus with extra cameras their frames from the same render
+            frame = self._model_frame(img, info)
+            if frame is None:
+                # Known only after the step, so the action is already running: restart the window
+                missing_extra += 1
+                frame_buffer, act_buffer, cond_buffer = [], [], []
+                if missing_extra > self.num_rollout_steps // 2:
+                    # Windows need past + pred frames in a row; a camera that keeps dropping
+                    # frames would keep the rollout (and the arm) going without filling any
+                    self.env.get_logger().error(
+                        f"Extra camera frames missing {missing_extra} times this rollout; ending it "
+                        f"after {idx} windows. Check hardware.extra_cameras")
+                    break
+                self.env.get_logger().warn("Missing extra camera frame; restarting the window")
+                continue
+
             # Slide buffer
             if len(frame_buffer) == self.past_length + self.pred_length:
                 frame_buffer.pop(0)
                 act_buffer.pop(0)
                 if self.cond_fields:
                     cond_buffer.pop(0)
-            frame_buffer.append(process_image(img, self.evaluator.dataset_name).permute(2, 0, 1))
+            frame_buffer.append(frame)
             act_buffer.append(act)
             if self.cond_fields:
                 # obs: EE position read as this action starts, i.e. where img was taken
@@ -1582,12 +1634,15 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
 
         # Compute average model loss
         avg_model_loss = total_model_loss / (self.batch_size*self.num_batches)
-        fig, ax = plt.subplots(2, 1, figsize=(6, 8))
-        # [:3]: the main camera (multi-camera frames stack the views in channels)
-        ax[0].imshow(cv2.cvtColor(train_return['x_pred'][0,0][:3].permute(1,2,0).detach().cpu().to(torch.float32).numpy(), cv2.COLOR_BGR2RGB))
-        ax[0].set_title("Model Prediction")
-        ax[1].set_title("Ground Truth")
-        ax[1].imshow(cv2.cvtColor(train_return['x_next'][0,-1][:3].permute(1,2,0).cpu().numpy(), cv2.COLOR_BGR2RGB))
+        # One column per camera view (multi-camera frames stack the views' RGB in channels)
+        views = config_views(self.config)
+        fig, ax = plt.subplots(2, len(views), figsize=(6 * len(views), 8), squeeze=False)
+        for i, view in enumerate(views):
+            suffix = f" ({view})" if len(views) > 1 else ""
+            ax[0, i].imshow(cv2.cvtColor(train_return['x_pred'][0,0][3*i:3*i+3].permute(1,2,0).detach().cpu().to(torch.float32).numpy(), cv2.COLOR_BGR2RGB))
+            ax[0, i].set_title("Model Prediction" + suffix)
+            ax[1, i].set_title("Ground Truth" + suffix)
+            ax[1, i].imshow(cv2.cvtColor(train_return['x_next'][0,-1][3*i:3*i+3].permute(1,2,0).cpu().numpy(), cv2.COLOR_BGR2RGB))
         run_path = Path(self.config['run_path'])
         run_path.mkdir(parents=True, exist_ok=True)
         fig.savefig(run_path / "train_pred.png")
@@ -1685,6 +1740,11 @@ class HardwareOfflineTrainer(ClosedLoopHardwareTrainer):
         self.log = torch.load(path, weights_only=False, mmap=True)   # mmap: raw frames can be many GB
         self.data_cfg = data_cfg_with_defaults(config['data'])
         self.cond_fields = cond_fields(config)
+        self.view_cfgs = view_data_cfgs(config)   # extra cameras (vae.views); empty for one
+        missing = [v for v in self.view_cfgs if f'images_{v}' not in self.log or f'valid_{v}' not in self.log]
+        if missing:
+            raise ValueError(f"replay_log {self.replay_log} has no {missing} frames, but the model uses those "
+                             f"cameras (vae.views); it was recorded without them in hardware.extra_cameras")
         base = getattr(self.dataset, 'dataset', None)
         res = [int(self.log['images'].shape[1]), int(self.log['images'].shape[2])]
         if (self.data_cfg['crop'] is not None and base is not None
@@ -1734,6 +1794,12 @@ class HardwareOfflineTrainer(ClosedLoopHardwareTrainer):
             if end - start < P + F:
                 continue
             frames = np.stack([preprocess_np(f, self.data_cfg) for f in self.log['images'][start:end].numpy()])
+            # Extra cameras: stacked after the main frame in channels; windows need every frame of them
+            valid = np.ones(end - start, dtype=bool)
+            for v, cfg in self.view_cfgs.items():
+                frames = np.concatenate([frames, np.stack(
+                    [preprocess_np(f, cfg) for f in self.log[f'images_{v}'][start:end].numpy()])], axis=-1)
+                valid &= self.log[f'valid_{v}'][start:end].numpy().astype(bool)
             actions = self.log['action'][start:end, :self.model.control_size].float()
             # ee = self.log['ee_pos'][start:end][:, self.cond_fields].float() if self.cond_fields else None
             ee = (cond_state(self.cond_fields, self.log['ee_pos'][start:end].numpy(),
@@ -1741,6 +1807,8 @@ class HardwareOfflineTrainer(ClosedLoopHardwareTrainer):
             for s in range(end - start - (P + F) + 1):
                 cond = ee[s:s + P] if ee is not None else None
                 if cond is not None and not (cond != 0).any(dim=-1).all():
+                    continue
+                if not valid[s:s + P + F].all():
                     continue
                 self.replay_buffer.add(img=to_tensor(frames[s:s + P]), action=actions[s + P - 1:s + P - 1 + F],
                                        reward=0.0, next_img=to_tensor(frames[s + P:s + P + F]), done=False,

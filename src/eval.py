@@ -17,6 +17,7 @@ from src.data_gen.gen_fetch import (
     is_robot_contact_geometry,
     process_image,
 )
+from src.multiview_dataset import config_views
 from src.utils import cond_fields, cond_state
 
 
@@ -343,8 +344,12 @@ class Evaluator():
         if first_raw is None:
             raise RuntimeError('No image from the robot camera after reset')
         obs, _, _, _, info = env.step(None)   # reports only: the reset gives no finger reading
-        # Prime the window (and its conditions) with the reset frame/position
-        frame_buffer = [process_image(first_raw, self.dataset_name, downscale=True).permute(2, 0, 1)] * past_len
+        # Prime the window (and its conditions) with the reset frame/position; with extra
+        # cameras (vae.views) a frame also holds their frames from the same render
+        first_frame = trainer._model_frame(first_raw, info)
+        if first_frame is None:
+            raise RuntimeError('No extra camera frame after reset (see hardware.extra_cameras)')
+        frame_buffer = [first_frame] * past_len
         cond_buffer = [measured(obs, info)] * past_len if fields else None
 
         teleop = getattr(trainer, 'eval_teleop', False)
@@ -357,6 +362,7 @@ class Evaluator():
 
         saved_state = torch.zeros((max_steps, 3 + A + 1), device='cpu')
         true_frames, recon_frames, pred_sequences = [], [], []
+        true_extra_frames = []   # extra cameras: model-size frames [3 * n_extra, h, w] (empty for one)
         plan_obj_vals, cem_costs, env_rew = [], [], []
         obj_terms = []  # mixed objectives: raw goal / exploration terms per step (teleop: measured KLs)
         mixed = trainer.obj_fun in trainer.MIXED_OBJECTIVES
@@ -415,7 +421,14 @@ class Evaluator():
                 last_send = now
 
                 # Frame k and the EE position where it was taken
-                frame_buffer.append(process_image(raw, self.dataset_name, downscale=True).permute(2, 0, 1))
+                frame = trainer._model_frame(raw, info)
+                if frame is None:
+                    # Known only after the step: the action runs; the next step plans from the old window
+                    print(f"No extra camera frame at step {step_idx}; skipping it")
+                    if teleop:
+                        last_row = None
+                    continue
+                frame_buffer.append(frame)
                 if fields:
                     c_k = measured(obs, info)
                     if not (c_k != 0).any():
@@ -476,6 +489,8 @@ class Evaluator():
                         z = zs[:, -1]
 
                 true_frames.append(process_image(raw, self.dataset_name, downscale=False).permute(2, 0, 1))
+                if frame.shape[0] > 3:
+                    true_extra_frames.append(frame[3:].cpu())
                 recon_frames.append(x_recon.detach().cpu())
                 pred_sequences.append(x_recon_next)
                 trainer._goal_progress(frame_buffer[-1], obs, cond_buffer[-1] if fields else None)   # did frame k reach its goal?
@@ -499,6 +514,7 @@ class Evaluator():
 
         return {
             'true_frames': true_frames,
+            'true_extra_frames': true_extra_frames,
             'recon_frames': recon_frames,
             'pred_sequences': pred_sequences,
             'plan_obj_vals': plan_obj_vals,
@@ -644,29 +660,41 @@ class Evaluator():
         series = self._objective_series(trainer, data)
         title = self._objective_title(trainer, data)
 
-        # Two image rows (decoder output / encoder input), plus a bottom row with
-        # the goal (image + EE pose) and one live plot per objective
+        # Two image rows (decoder output / encoder input) per camera view, plus a
+        # bottom row with the goal (image + EE pose) and one live plot per objective
         cols = pred_len + 1
         show_obj = len(series) > 0
         goal_image = getattr(trainer, 'goal_image', None)
         bottom = show_obj or goal_image is not None
-        fig = plt.figure(figsize=(3 * cols, 11.5 if bottom else 8.5))
-        gs = fig.add_gridspec(3 if bottom else 2, cols,
-                              height_ratios=[1, 1, 0.8] if bottom else [1, 1])
-        ax = np.array([[fig.add_subplot(gs[r, c]) for c in range(cols)] for r in range(2)])
+        # Extra cameras (vae.views): their true frames, [3 * n_extra, h, w] per step
+        true_extra = data.get('true_extra_frames') or []
+        n_extra = true_extra[0].shape[0] // 3 if true_extra else 0
+        extra_names = config_views(trainer.config)[1:1 + n_extra]
+        img_rows = 2 * (1 + n_extra)
+        fig = plt.figure(figsize=(3 * cols, 4.25 * img_rows + (3.0 if bottom else 0.0)))
+        gs = fig.add_gridspec(img_rows + (1 if bottom else 0), cols,
+                              height_ratios=[1] * img_rows + ([0.8] if bottom else []))
+        ax = np.array([[fig.add_subplot(gs[r, c]) for c in range(cols)] for r in range(img_rows)])
         for j in range(cols):
-            ax[0, j].set_title(f"t={j}")
-            ax[1, j].set_title(f"t={j}")
+            for r in range(img_rows):
+                ax[r, j].set_title(f"t={j}")
         fig.suptitle(title, fontsize=14, fontweight='bold')
 
         blank = np.zeros_like(true_frames[0].permute(1, 2, 0))
+        blank_extra = np.zeros_like(true_extra[0][:3].permute(1, 2, 0)) if n_extra else None
         ims = []
         for j in range(cols):
             ims.append(ax[0, j].imshow(blank))
             ims.append(ax[1, j].imshow(blank))
+        # extra_ims[k][j]: (decoder output, encoder input) of extra view k at column j
+        extra_ims = [[(ax[2 + 2 * k, j].imshow(blank_extra), ax[3 + 2 * k, j].imshow(blank_extra))
+                      for j in range(cols)] for k in range(n_extra)]
         for a in ax.flatten():
             a.axis('off')
-        for r, label in enumerate(("Decoder output", "Encoder input")):
+        row_labels = ["Decoder output", "Encoder input"]
+        if n_extra:
+            row_labels = [f"{label} ({view})" for view in ['main', *extra_names] for label in row_labels]
+        for r, label in enumerate(row_labels):
             ax[r, 0].text(-0.1, 0.5, label, transform=ax[r, 0].transAxes, rotation=90,
                           ha='center', va='center', fontsize=13, fontweight='bold')
 
@@ -674,18 +702,26 @@ class Evaluator():
         # A goal sequence shows the goal each step was planning toward.
         goal_seq = getattr(trainer, 'goal_sequence', None) or []
         step_goal = data.get('goal_idx') or []
+        goal_extra_ims = []   # the goal's extra-camera images, next to its main image
         if goal_image is not None:
-            goal_ax = fig.add_subplot(gs[2, 0])
+            goal_ax = fig.add_subplot(gs[img_rows, 0])
             goal_ax.axis('off')
             goal_im = goal_ax.imshow(blank)
             goal_pose = goal_ax.text(0.5, -0.04, '', transform=goal_ax.transAxes,
                                      ha='center', va='top', fontsize=11)
             goal_pose.set_in_layout(False)   # it would shrink every tile to make room
+            for k, view in enumerate(extra_names):
+                a = fig.add_subplot(gs[img_rows, 1 + k])
+                a.axis('off')
+                a.set_title(f"Goal ({view})")
+                goal_extra_ims.append(a.imshow(blank_extra))
 
         def show_goal(frame_idx):
             i = step_goal[frame_idx] if frame_idx < len(step_goal) else None
             goal = goal_seq[i] if i is not None else {'image': goal_image, 'ee_pos': getattr(trainer, 'goal_ee_pos', None)}
             goal_im.set_data(goal['image'][:3].permute(1, 2, 0).detach().cpu().numpy())
+            for k, im in enumerate(goal_extra_ims):
+                im.set_data(goal['image'][3 + 3 * k:6 + 3 * k].permute(1, 2, 0).detach().cpu().numpy())
             goal_ax.set_title(f"Goal {i + 1}/{len(goal_seq)}" if len(goal_seq) > 1 and i is not None
                               else "Goal")
             ee = goal['ee_pos']
@@ -698,7 +734,7 @@ class Evaluator():
         # One live plot per objective: median over the CEM samples with their 25-75% band
         obj_plots = []
         if show_obj:
-            obj_gs = gs[2, 1 if goal_image is not None else 0:].subgridspec(1, len(series), wspace=0.3)
+            obj_gs = gs[img_rows, 1 + len(goal_extra_ims) if goal_image is not None else 0:].subgridspec(1, len(series), wspace=0.3)
             for k, (label, med, q25, q75) in enumerate(series):
                 obj_ax = fig.add_subplot(obj_gs[0, k])
                 obj_ax.set_xlim(0, max(len(med) - 1, 1))
@@ -721,8 +757,8 @@ class Evaluator():
             recon = recon_frames[frame_idx].squeeze(0)
 
             for j in range(cols):
-                ax[0, j].set_title(f"t={frame_idx + j}")
-                ax[1, j].set_title(f"t={frame_idx + j}")
+                for r in range(img_rows):
+                    ax[r, j].set_title(f"t={frame_idx + j}")
             ims[0].set_data(recon[:3].permute(1, 2, 0).detach().cpu().numpy())
             ims[1].set_data(true_curr[:3].permute(1, 2, 0).detach().cpu().numpy())
             if goal_image is not None:
@@ -730,13 +766,26 @@ class Evaluator():
 
             for j in range(1, cols):
                 pred_frame = pred_sequences[frame_idx][j-1].squeeze(0)
-                ims[2 * j].set_data(pred_frame.permute(1, 2, 0).detach().cpu().numpy())
+                ims[2 * j].set_data(pred_frame[:3].permute(1, 2, 0).detach().cpu().numpy())
                 # Future ground truth (full-res, pre-encoder); blank past the end of the rollout
                 if frame_idx + j < len(true_frames):
                     true_frame = true_frames[frame_idx + j].squeeze(0)
                     ims[2 * j + 1].set_data(true_frame[:3].permute(1, 2, 0).detach().cpu().numpy())
                 else:
                     ims[2 * j + 1].set_data(blank)
+
+            # Extra cameras: channels 3 + 3k of the decoder output; their frames as the model saw them
+            for k in range(n_extra):
+                out, true = slice(3 + 3 * k, 6 + 3 * k), slice(3 * k, 3 * k + 3)
+                extra_ims[k][0][0].set_data(recon[out].permute(1, 2, 0).detach().cpu().numpy())
+                extra_ims[k][0][1].set_data(true_extra[frame_idx][true].permute(1, 2, 0).numpy())
+                for j in range(1, cols):
+                    pred_frame = pred_sequences[frame_idx][j-1].squeeze(0)
+                    extra_ims[k][j][0].set_data(pred_frame[out].permute(1, 2, 0).detach().cpu().numpy())
+                    if frame_idx + j < len(true_extra):
+                        extra_ims[k][j][1].set_data(true_extra[frame_idx + j][true].permute(1, 2, 0).numpy())
+                    else:
+                        extra_ims[k][j][1].set_data(blank_extra)
 
             steps = np.arange(frame_idx + 1)
             for p in obj_plots:

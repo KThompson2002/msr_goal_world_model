@@ -19,9 +19,13 @@ a conditional model encode the goal, and lets eval report the distance to it.
 
 File contents::
 
-    image    (H, W, 3) uint8   native RGB frame
-    ee_pos   (3,) float32      measured EE [x, y, z] in base_link
-    meta     str               JSON: source, library/episode/step or capture time, recording info
+    image          (H, W, 3) uint8   native RGB frame
+    ee_pos         (3,) float32      measured EE [x, y, z] in base_link
+    finger         () float32        measured finger joint position (NaN if unknown)
+    image_<name>   (h, w, 3) uint8   per extra camera (hardware.extra_cameras / the library's
+                                     images_<name>), the frame taken with ``image``; previewed
+                                     as <goal>_<name>.png. Multi-camera models need them.
+    meta           str               JSON: source, library/episode/step or capture time, recording info
 
 Only numpy, yaml and cv2 are needed, so it runs on the robot laptop.
 
@@ -38,7 +42,7 @@ import cv2
 import numpy as np
 
 from src.collect import LIBRARY_PATH, PROJECT_ROOT, ask, load_config
-from src.episode_store import EpisodeLibrary
+from src.episode_store import EpisodeLibrary, extra_names
 from src.remote_env import make_hardware_env, uses_ros
 
 GOAL_PATH = PROJECT_ROOT / "data" / "goals"
@@ -46,7 +50,7 @@ SETTLE_SEC = 1.0   # let the arm stop moving before the live capture
 
 
 def from_library(name, episode, step):
-    """Frame ``step`` of episode ``episode`` in library ``name`` -> (image, ee_pos, meta)."""
+    """Frame ``step`` of episode ``episode`` in library ``name`` -> (image, ee_pos, finger, meta, extras)."""
     library = EpisodeLibrary(LIBRARY_PATH / name)
     entry = library.episodes[episode]
     data = library.load_episode(episode)
@@ -60,7 +64,14 @@ def from_library(name, episode, step):
     meta = {'source': 'library', 'library': name, 'episode': episode, 'file': entry['file'],
             'step': step, 'recording': library.recording}
     finger = float(data['finger'][step]) if 'finger' in data else float('nan')
-    return data['images'][step], data['ee_pos'][step], finger, meta
+    # Extra cameras recorded with this frame (skipped where none had arrived)
+    extras = {n: data[f'images_{n}'][step] for n in extra_names(data) if data[f'valid_{n}'][step]}
+    return data['images'][step], data['ee_pos'][step], finger, meta, extras
+
+
+def live_extras(info):
+    """``{camera: frame}`` of the extra cameras in a step's ``info`` (those that had a frame)."""
+    return {n: f for n, f in ((info or {}).get('extra_frames') or {}).items() if f is not None}
 
 
 @contextmanager
@@ -94,7 +105,7 @@ def live_meta(env, hw_cfg, config_name, image, source='live'):
 
 
 def from_live(config_name, local, home):
-    """Teleop to the goal pose and capture it -> (image, ee_pos, meta)."""
+    """Teleop to the goal pose and capture it -> (image, ee_pos, finger, meta, extras)."""
     with live_env(config_name, local) as (env, hw_cfg):
         if home:
             env.reset()
@@ -111,7 +122,8 @@ def from_live(config_name, local, home):
 
         if image is None:
             raise RuntimeError('Could not read a frame from the camera')
-        return image, ee_pos, finger, live_meta(env, hw_cfg, config_name, image)
+        # render(native=True) also took the extra cameras' native frames; step returns them
+        return image, ee_pos, finger, live_meta(env, hw_cfg, config_name, image), live_extras(info)
 
 
 def stream_live(config_name, local, home, every, count, out_dir):
@@ -147,7 +159,7 @@ def stream_live(config_name, local, home, every, count, out_dir):
                 meta = live_meta(env, hw_cfg, config_name, image, source='live_stream')
                 meta.update(index=saved, t=round(tick - t0, 3))
                 # save_goal(out_dir / f'{saved:03d}.npz', image, ee_pos, meta)
-                save_goal(out_dir / f'{saved:03d}.npz', image, ee_pos, finger, meta)
+                save_goal(out_dir / f'{saved:03d}.npz', image, ee_pos, finger, meta, live_extras(info))
                 saved += 1
         except KeyboardInterrupt:
             pass
@@ -156,15 +168,23 @@ def stream_live(config_name, local, home, every, count, out_dir):
         print(f'Saved {saved} goals to {out_dir}')
 
 
-def save_goal(out, image, ee_pos, finger, meta):
-    """Write one goal (``.npz``) and its ``.png`` preview."""
+def save_goal(out, image, ee_pos, finger, meta, extras=None):
+    """Write one goal (``.npz``) and its ``.png`` preview(s); ``extras``: ``{camera: RGB frame}``."""
+    extras = extras or {}
     meta['created'] = datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
+    meta['extra_cameras'] = sorted(extras)
     out.parent.mkdir(parents=True, exist_ok=True)   # --name <sequence>/<NN_name> makes a goal sequence directory
     # np.savez_compressed(out, image=np.asarray(image, dtype=np.uint8), ee_pos=ee_pos,
     #                     meta=np.array(json.dumps(meta)))
     np.savez_compressed(out, image=np.asarray(image, dtype=np.uint8), ee_pos=ee_pos,
-                        finger=np.float32(finger), meta=np.array(json.dumps(meta)))
+                        finger=np.float32(finger), meta=np.array(json.dumps(meta)),
+                        **{f'image_{n}': np.asarray(f, dtype=np.uint8) for n, f in extras.items()})
     cv2.imwrite(str(out.with_suffix('.png')), cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
+    for n, f in extras.items():
+        cv2.imwrite(str(out.with_name(f'{out.stem}_{n}.png')),
+                    cv2.cvtColor(np.asarray(f, dtype=np.uint8), cv2.COLOR_RGB2BGR))
+    if extras:
+        print(f'  + {", ".join(extras)} camera image(s)')
     # print(f'Saved {out} ({image.shape[1]}x{image.shape[0]}, '
     #       f'ee_pos [{", ".join(f"{v:.3f}" for v in ee_pos)}])  and a .png preview')
     print(f'Saved {out} ({image.shape[1]}x{image.shape[0]}, '
@@ -211,15 +231,15 @@ def main():
         parser.error(f'{out} exists; use --force to overwrite')
 
     if args.live:
-        image, ee_pos, finger, meta = from_live(args.config, args.local, home=not args.no_home)
-        if not np.isfinite(finger):
-            print('WARNING: no finger reading; this goal cannot be used with the finger in vae.cond_fields')
+        image, ee_pos, finger, meta, extras = from_live(args.config, args.local, home=not args.no_home)
     else:
-        image, ee_pos, meta = from_library(args.library, args.episode, args.step)
+        image, ee_pos, finger, meta, extras = from_library(args.library, args.episode, args.step)
+    if not np.isfinite(finger):
+        print('WARNING: no finger reading; this goal cannot be used with the finger in vae.cond_fields')
     ee_pos = np.asarray(ee_pos, dtype=np.float32).reshape(3)
     if not np.any(ee_pos):
         raise RuntimeError('EE position is all zeros (TF lookup failed); not saving this goal')
-    save_goal(out, image, ee_pos, finger, meta)
+    save_goal(out, image, ee_pos, finger, meta, extras)
 
 
 if __name__ == '__main__':

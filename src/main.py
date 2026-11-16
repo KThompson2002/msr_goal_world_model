@@ -23,7 +23,7 @@ import torch
 import yaml
 
 from src.dataset import E2CDataset, SequenceDataset
-from src.model.multiview import MultiViewRSSME2C
+from src.model.multiview import MultiViewRSSME2C, warm_start
 from src.model.rssm import RSSME2C
 from src.multiview_dataset import MultiViewSequenceDataset, check_views, config_views
 from src.trainer import (
@@ -82,7 +82,8 @@ def _build_model(config, device):
     vae = config['vae']
     views = config_views(config)
     # Extra cameras (vae.views): same model with a per-view encoder/decoder
-    multiview = {'views': views, 'cond_per_head': vae.get('cond_per_head', False)} if len(views) > 1 else {}
+    multiview = ({'views': views, 'cond_per_head': vae.get('cond_per_head', False),
+                  'view_latent_sizes': vae.get('view_latent_sizes')} if len(views) > 1 else {})
     return (MultiViewRSSME2C if multiview else RSSME2C)(
         enc_latent_size=config['vae']['enc_latent_size'],
         stochastic_size=config['trans']['stochastic_size'],
@@ -218,8 +219,15 @@ def main():
     resume = config['train'].get('resume', False)
     if resume and load_path is None:
         raise ValueError('train.resume needs train.load_path (the run directory to continue)')
+    warm_start_path = config['train'].get('warm_start_path')
+    if load_path is None and warm_start_path:
+        # Extra cameras on a trained single-camera model (src.model.multiview.warm_start)
+        warm_start(model, warm_start_path, config)
+    elif warm_start_path:
+        print(f'train.warm_start_path ignored: the weights come from train.load_path\n')
     if load_path is None:
-        print('Training model from scratch\n')
+        print('Training model from scratch\n' if not warm_start_path else
+              f'Training model from the warm start ({warm_start_path})\n')
         config['run_path'].mkdir(parents=True, exist_ok=True)
         config_save['load_path'] = config['run_path']
         curr_epoch = 0

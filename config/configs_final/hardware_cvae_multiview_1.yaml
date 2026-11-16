@@ -1,0 +1,117 @@
+# Closed-loop training on the robot of the two-camera CVAE world model (main +
+# wrist): hardware_cvae_yz_12 with the wrist camera added. Saves to
+# runs/hardware/hardware_multiview_<seed>.
+#
+# Each frame is the main and wrist RGB images stacked in channels; the wrist
+# frame is the one the env takes in the same render() as the main frame
+# (hardware.extra_cameras). Per view: a CNN and an MLP that sees the condition;
+# the embeddings are concatenated into the posterior. The decoder is a shared FC
+# trunk on [z ‖ c], then per view an FC head and a deconv stack
+# (src/model/multiview.py). Goals need the wrist image too: make them with
+# src/make_goal.py using this config (it saves every extra camera).
+#
+# Warm start: train.warm_start_path starts from a trained single-camera run
+# (its main-camera encoder/decoder, GRU, prior and posterior), with the wrist
+# camera's inputs to the posterior at zero, so the model starts out computing
+# exactly what that run did and learns to use the wrist from there. The run
+# must match this config's condition (cond_fields), latent sizes, conv settings
+# and image size, and its enc_latent_size must be view_latent_sizes[0].
+# Config
+seed: 1
+# Encoder/Decoder
+vae:
+  enc_latent_size: 384              # sum of view_latent_sizes
+  view_latent_sizes: [256, 128]     # main (= a single-camera run's enc_latent_size, for the warm start), wrist
+  enc_kernel_size: 3
+  dec_kernel_size: 4
+  stride: 2
+  pad: 1
+  conditional: True                 # CVAE on the measured EE position
+  cond_fields: [1, 2, 3]            # indices into [x, y, z, finger]: y, z, finger
+  cond_normalize: False             # False: raw base_link metres | True: map [cond_low, cond_high] to [-1, 1]
+  cond_low: [-0.9, 0.825]           # CBF box (y, z), only read with cond_normalize
+  cond_high: [-0.4, 1.3]
+  views: [main, wrist]              # main = hardware.camera; wrist = hardware.extra_cameras.wrist
+  cond_per_head: False              # True: also append the condition to each decoder view head
+# Loss hyperparams
+loss:
+  loss_type: rssm
+  image_loss: mse                   # Image reconstruction loss type: mse | nll
+  recon_mult: !!float 1e3           # MSE Reconstruction loss multiplier
+  beta: !!float 7e-5                # Standard Gaussian KL multiplier
+  lambda: !!float 1e-3              # Transition KL multiplier
+  kld_anneal_mode: linear           # Beta annealing mode: const | linear
+# Transition model hyperparams
+trans:
+  stochastic_size: 32               # Stochastic state model latent dim
+  deterministic_size: 256           # Deterministic state model latent dim
+  past_length: 3                    # Length of image history passed into encoder
+  pred_length: 4                    # Length of image prediction horizon
+  alpha: !!float 8e-5               # Learning rate
+  weight_decay: !!float 1e-4        # Adam optimizer weight decay
+  control_size: 3                   # [dy, dz, gripper]
+# Seeds the replay buffer: libraries must have the wrist frames (recorded with hardware.extra_cameras)
+data:
+  libraries:
+    - name: stretch_yz_3hz_v8       # the only library with wrist frames so far
+  image_size: 64                    # keep = hardware.image_size: the control loop sees 64x64 render() frames
+  crop: null                        # keep null for the same reason (until the control loop uses src/preprocess.py)
+  view_crop:                        # must stay null here for the same reason
+    wrist: null
+  interpolation: linear             # linear matches env.render()
+  frame_skip: 1
+  test_fraction: 0.0
+# Training settings
+train:
+  dataset: hardware_stretch_yz_3hz_v8
+  batch_size: 128                   # 2 cameras: needs more GPU memory than one (batch 32 peaks ~1.4 GiB)
+  num_epochs: 100
+  device: cuda:0
+  render: False
+  save: True
+  eval: True
+  plot_freq: 10000
+  train_ratio: 0.9
+  # warm_start_path: runs/hardware/hardware_cvae_12   # a trained single-camera run with this condition
+  # load_path: runs/hardware/hardware_multiview_1
+  eval_only: False
+closed_loop:
+  closed_loop: True
+  policy: hardware
+  objective: pixel
+  hardware: True
+  epochs_warmup: 0
+  num_batches: 100
+  plan_horizon: 12
+  num_rollout_steps: 100
+  buffer_capacity: 2000
+  samples: 100
+  elite_frac: 0.1
+  iters: 4
+  init_control: random
+  sigma_init: 0.05
+  sigma_min: 0.01
+  alpha: 0.2
+  teleop_epochs: 0
+  teleop_cycle: 10
+  teleop_at_start: False
+
+hardware:
+  robot: stretch            # stretch | wx200 | remote (trainer on the GPU server; src/env_server.py on the laptop)
+  plane: yz
+  control_period: 0.25      # s per action; two cameras make CEM slower, check its time against this
+  max_hold: 0.5
+  max_speed: 0.05
+  publish_hz: 20.0
+  camera: /dev/video2
+  image_size: 64
+  log_states: True          # the state log also keeps the wrist frames (replay_log can retrain from it)
+  gripper: True
+  gripper_dwell: 1.0
+  gripper_settle: 1.0
+  gripper_deadband: 0.0
+  gripper_mode: velocity
+  extra_cameras:
+    wrist: /gripper_camera/color/image_rect_raw/compressed
+  host: 127.0.0.1
+  port: 6000
