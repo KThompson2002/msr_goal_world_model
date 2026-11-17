@@ -771,52 +771,79 @@ class Evaluator():
     def _animate_simple(self, trainer, data, series, title, run_path, vid_name):
         """Compact eval video: the camera's full-res video in one big tile; to its
         right the true next frame, the model's predicted next frame and the
-        current (sub)goal; the live objective plot(s) along the bottom."""
+        current (sub)goal; the live objective plot(s) along the bottom.
+
+        With ``closed_loop.with_wrist: True`` and extra cameras (``vae.views``,
+        e.g. a wrist camera) each of these tiles gets that camera's view next to
+        it (its frames at model size: the main camera is the only one recorded
+        at full res).
+        """
         true_frames = data['true_frames']
+        true_extra = data.get('true_extra_frames') or []
         pred_sequences = data['pred_sequences']
         goal_image = getattr(trainer, 'goal_image', None)
         goal_events = data.get('goal_events') or []
         n_goals = len(getattr(trainer, 'goal_sequence', None) or [])
         n = len(true_frames)
+        with_wrist = bool(trainer.config.get('closed_loop', {}).get('with_wrist', False))
+        if with_wrist and not true_extra:
+            print('closed_loop.with_wrist: the model has no extra camera (vae.views); showing the main camera only')
+        n_extra = true_extra[0].shape[0] // 3 if with_wrist and true_extra else 0
+        views = ['main', *config_views(trainer.config)[1:1 + n_extra]]
+        V = len(views)
 
-        def rgb(x):
-            return x.squeeze(0)[:3].permute(1, 2, 0).detach().cpu().numpy()
+        def rgb(x, v=0):
+            """View ``v``'s RGB (channels 3v..3v+2) of a [C, h, w] / [1, C, h, w] frame, as h x w x 3."""
+            return x.squeeze(0)[3 * v:3 * v + 3].permute(1, 2, 0).detach().cpu().numpy()
 
-        fig = plt.figure(figsize=(13, 10 if series else 7.5), layout='constrained')
-        gs = fig.add_gridspec(3 + (1 if series else 0), 2, width_ratios=[3, 1],
+        def true_at(i, v):
+            """View ``v`` of the true frame ``i``: full res for the main camera, model size for the rest."""
+            return rgb(true_frames[i]) if v == 0 else rgb(true_extra[i], v - 1)
+
+        def suffix(v):
+            return '' if V == 1 else f" ({views[v]})"
+
+        # Columns: the big tiles (main, then each extra camera), then the small tiles per view
+        width_ratios = [3] + [2] * (V - 1) + [1] * V
+        fig = plt.figure(figsize=(3.25 * sum(width_ratios), 10 if series else 7.5), layout='constrained')
+        gs = fig.add_gridspec(3 + (1 if series else 0), 2 * V, width_ratios=width_ratios,
                               height_ratios=[1, 1, 1] + ([1.4] if series else []))
         fig.suptitle(title, fontsize=13, fontweight='bold')
 
-        main_ax = fig.add_subplot(gs[0:3, 0])
-        side = [fig.add_subplot(gs[r, 1]) for r in range(3)]
-        for a in (main_ax, *side):
+        big_axs = [fig.add_subplot(gs[0:3, v]) for v in range(V)]
+        side = [[fig.add_subplot(gs[r, V + v]) for v in range(V)] for r in range(3)]   # side[row][view]
+        for a in (*big_axs, *[a for row in side for a in row]):
             a.axis('off')
-        main_im = main_ax.imshow(rgb(true_frames[0]))
-        blank_small = np.zeros_like(rgb(pred_sequences[0][0]))
-        true_next_im = side[0].imshow(rgb(true_frames[1]) if n > 1 else rgb(true_frames[0]) * 0)
-        pred_next_im = side[1].imshow(blank_small)
-        side[0].set_title("True next (t+1)")
-        side[1].set_title("Predicted next (t+1)")
+        big_ims = [a.imshow(true_at(0, v)) for v, a in enumerate(big_axs)]
+        true_next_ims = [side[0][v].imshow(true_at(min(1, n - 1), v)) for v in range(V)]
+        pred_next_ims = [side[1][v].imshow(rgb(pred_sequences[0][0], v)) for v in range(V)]
+        for v in range(V):
+            side[0][v].set_title("True next (t+1)" + suffix(v))
+            side[1][v].set_title("Predicted next (t+1)" + suffix(v))
+        goal_ims = []
         if goal_image is not None:
-            goal_im = side[2].imshow(rgb(goal_image))
+            goal_ims = [side[2][v].imshow(rgb(goal_image, v)) for v in range(V)]
         else:
-            side[2].text(0.5, 0.5, 'no goal', ha='center', va='center', transform=side[2].transAxes)
-            side[2].set_title("Goal")
+            side[2][0].text(0.5, 0.5, 'no goal', ha='center', va='center', transform=side[2][0].transAxes)
+            side[2][0].set_title("Goal")
 
         obj_plots = self._setup_obj_plots(fig, gs[3, :], series, goal_events, n_goals) if series else []
 
         def update(frame_idx):
-            main_ax.set_title(f"Camera, t={frame_idx}", fontsize=13)
-            main_im.set_data(rgb(true_frames[frame_idx]))
-            if frame_idx + 1 < n:
-                true_next_im.set_data(rgb(true_frames[frame_idx + 1]))
-            else:
-                true_next_im.set_data(rgb(true_frames[frame_idx]) * 0)   # past the end of the rollout
-            pred_next_im.set_data(rgb(pred_sequences[frame_idx][0]))
-            if goal_image is not None:
+            for v in range(V):
+                big_axs[v].set_title(("Camera" if V == 1 else f"Camera ({views[v]})") + f", t={frame_idx}",
+                                     fontsize=13)
+                big_ims[v].set_data(true_at(frame_idx, v))
+                if frame_idx + 1 < n:
+                    true_next_ims[v].set_data(true_at(frame_idx + 1, v))
+                else:
+                    true_next_ims[v].set_data(true_at(frame_idx, v) * 0)   # past the end of the rollout
+                pred_next_ims[v].set_data(rgb(pred_sequences[frame_idx][0], v))
+            if goal_ims:
                 goal, label = self._goal_at(trainer, data, frame_idx)
-                goal_im.set_data(rgb(goal['image']))
-                side[2].set_title(label)
+                for v, im in enumerate(goal_ims):
+                    im.set_data(rgb(goal['image'], v))
+                    side[2][v].set_title(label + suffix(v))
             self._update_obj_plots(obj_plots, frame_idx)
 
         ani = FuncAnimation(fig, update, frames=n, interval=5.)
