@@ -720,10 +720,14 @@ class Evaluator():
                 model window. If False, feed the model's predicted next frame
                 (open-loop rollout).
 
-        ``closed_loop.simple: True`` renders the compact layout instead
-        (:meth:`_animate_simple`): the camera video, true / predicted next frame
-        and current goal, and the live objective underneath.
+        Which videos (all from the one rollout) come from ``closed_loop.eval_videos``:
+        a list of ``full`` (:meth:`_animate_full`), ``simple`` (:meth:`_animate_simple`:
+        the camera video, true / predicted next frame and current goal, the live
+        objective underneath) and ``simple_wrist`` (``simple`` with the extra
+        camera next to each tile), or ``all`` for the three. Without it,
+        ``closed_loop.simple`` / ``with_wrist`` pick one: ``full`` by default.
         """
+        videos = self._eval_videos(trainer.config.get('closed_loop', {}))
         data = self._collect_planner_rollout(trainer, max_steps, closed_loop, env_reset_seed)
         if not data['true_frames']:
             print('No frames recorded; nothing to render')
@@ -734,11 +738,14 @@ class Evaluator():
         goal_events = data.get('goal_events') or []
         n_goals = len(getattr(trainer, 'goal_sequence', None) or [])
 
-        simple = bool(trainer.config.get('closed_loop', {}).get('simple', False))
-        vid_name = (('CL_' if closed_loop else 'vis_OL_') + closed_loop_policy
-                    + ('_simple' if simple else '') + f'_{trainer.curr_epoch}.mp4')
-        animate = self._animate_simple if simple else self._animate_full
-        animate(trainer, data, series, title, run_path, vid_name)
+        for video in videos:
+            vid_name = (('CL_' if closed_loop else 'vis_OL_') + closed_loop_policy
+                        + ('' if video == 'full' else f'_{video}') + f'_{trainer.curr_epoch}.mp4')
+            if video == 'full':
+                self._animate_full(trainer, data, series, title, run_path, vid_name)
+            else:
+                self._animate_simple(trainer, data, series, title, run_path, vid_name,
+                                     with_wrist=video == 'simple_wrist')
 
         # Graph the planner objective(s) over the rollout (median + 25/75 band)
         if data.get('teleop'):
@@ -768,15 +775,34 @@ class Evaluator():
             return ({'image': trainer.goal_image, 'ee_pos': getattr(trainer, 'goal_ee_pos', None)}, "Goal")
         return goal_seq[i], (f"Goal {i + 1}/{len(goal_seq)}" if len(goal_seq) > 1 else "Goal")
 
-    def _animate_simple(self, trainer, data, series, title, run_path, vid_name):
+    EVAL_VIDEOS = ('full', 'simple', 'simple_wrist')
+
+    @classmethod
+    def _eval_videos(cls, closed_cfg):
+        """The eval video layouts to render, from ``closed_loop.eval_videos``
+        (a name, a list, or ``all``) or else ``simple`` / ``with_wrist``."""
+        videos = closed_cfg.get('eval_videos')
+        if videos is None:
+            if not closed_cfg.get('simple', False):
+                return ['full']
+            return ['simple_wrist' if closed_cfg.get('with_wrist', False) else 'simple']
+        if isinstance(videos, str):
+            videos = list(cls.EVAL_VIDEOS) if videos == 'all' else [videos]
+        unknown = [v for v in videos if v not in cls.EVAL_VIDEOS]
+        if unknown or not videos:
+            raise ValueError(f"closed_loop.eval_videos must list {' | '.join(cls.EVAL_VIDEOS)} "
+                             f"(or be 'all'), got {videos}")
+        return list(dict.fromkeys(videos))   # drop repeats, keep the order
+
+    def _animate_simple(self, trainer, data, series, title, run_path, vid_name, with_wrist=False):
         """Compact eval video: the camera's full-res video in one big tile; to its
         right the true next frame, the model's predicted next frame and the
         current (sub)goal; the live objective plot(s) along the bottom.
 
-        With ``closed_loop.with_wrist: True`` and extra cameras (``vae.views``,
-        e.g. a wrist camera) each of these tiles gets that camera's view next to
-        it (its frames at model size: the main camera is the only one recorded
-        at full res).
+        With ``with_wrist`` and extra cameras (``vae.views``, e.g. a wrist
+        camera) each of these tiles gets that camera's view next to it (its
+        frames at model size: the main camera is the only one recorded at full
+        res).
         """
         true_frames = data['true_frames']
         true_extra = data.get('true_extra_frames') or []
@@ -785,9 +811,8 @@ class Evaluator():
         goal_events = data.get('goal_events') or []
         n_goals = len(getattr(trainer, 'goal_sequence', None) or [])
         n = len(true_frames)
-        with_wrist = bool(trainer.config.get('closed_loop', {}).get('with_wrist', False))
         if with_wrist and not true_extra:
-            print('closed_loop.with_wrist: the model has no extra camera (vae.views); showing the main camera only')
+            print('Wrist video asked for, but the model has no extra camera (vae.views); showing the main camera only')
         n_extra = true_extra[0].shape[0] // 3 if with_wrist and true_extra else 0
         views = ['main', *config_views(trainer.config)[1:1 + n_extra]]
         V = len(views)
