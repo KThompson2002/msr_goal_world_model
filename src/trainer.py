@@ -1023,6 +1023,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         self.goal_ee_pos = None
         self.goal_sequence = []   # goal_path's goal(s), in order (_load_goal)
         self.goal_log = []
+        self.goal_events = []
         # closed_loop.eval_teleop: the keyboard drives the eval rollout, scored by measured
         # pixel KL and (with a goal_path) goal KL whatever the objective
         self.eval_teleop = bool(self.closed_cfg.get('eval_teleop', False))
@@ -1151,7 +1152,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
     GOAL_SUFFIXES = ('.npz', '.png', '.jpg', '.jpeg')
     PLANE_FIELDS = {'yz': [1, 2], 'xy': [0, 1]}   # EE [x, y, z] indices the arm moves in
     GOAL_REACHED_UNITS = {'ee': 'm (in-plane EE distance)', 'kl': 'KL',
-                          'mu_ratio': 'x the latent-mean gap to the next goal'}
+                          'mu_ratio': "x the current frame's latent-mean distance to the next goal"}
 
     def _load_goal(self, goal_path):
         """
@@ -1167,9 +1168,10 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         for ``goal_reached_steps`` frames in a row (see :meth:`_goal_progress`),
         measured by ``goal_reached_by``: ``ee`` (in-plane EE distance, m),
         ``kl`` (KL from the current frame's posterior to the goal's), or
-        ``mu_ratio`` (``|mu - mu_goal| / |mu_next_goal - mu_goal|``, L2 over the
-        posterior means: reached once the robot has covered enough of the
-        latent gap to the next goal; threshold defaults to 0.5).
+        ``mu_ratio`` (``|mu_goal - mu_t| / |mu_next_goal - mu_t|``, L2 over the
+        posterior means: reached once the current frame is enough closer to this
+        goal than to the next one; the last goal compares against the previous
+        goal; threshold defaults to 0.5).
         """
         if not goal_path:
             raise ValueError(f"closed_loop.objective '{self.obj_fun}' needs closed_loop.goal_path")
@@ -1216,6 +1218,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                   f"{self.GOAL_REACHED_UNITS[self.goal_reached_by]} "
                   f"for {self.goal_reached_steps} frames")
         self.goal_log = []   # per frame: (goal index, reached metric); filled by _goal_progress
+        self.goal_events = []   # (goal_log index, goal index) each time a goal is reached
         self._set_goal(0)
 
     def _read_goal(self, goal_file):
@@ -1288,6 +1291,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         if self.goal_image is not None:
             self._set_goal(0)
             self.goal_log = []
+            self.goal_events = []
 
     def _goal_progress(self, frame, obs, cond=None):
         """
@@ -1320,12 +1324,11 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                     if self.goal_reached_by == 'kl':
                         metric = self._kl_diag_gaussian(mu, log_var, self.mu_goal.float(),
                                                         self.log_var_goal.float()).item()
-                    else:   # mu_ratio: |mu - mu_goal| / |mu_next - mu_goal|
-                        # The last goal has no next one: scale by the gap from the previous goal
+                    else:   # mu_ratio: |mu_goal - mu_t| / |mu_next - mu_t|
+                        # The last goal has no next one: compare against the previous goal
                         other = self.goal_idx + 1 if self.goal_idx + 1 < n else self.goal_idx - 1
-                        mu_goal = self.mu_goal.float()
-                        gap = torch.linalg.norm(self._goal_mu(other) - mu_goal)
-                        metric = (torch.linalg.norm(mu - mu_goal) / gap.clamp_min(1e-12)).item()
+                        to_other = torch.linalg.norm(self._goal_mu(other) - mu)
+                        metric = (torch.linalg.norm(self.mu_goal.float() - mu) / to_other.clamp_min(1e-12)).item()
         self.goal_log.append((self.goal_idx, metric))
         if n == 1 or not metric <= self.goal_reached_threshold:   # NaN never counts
             self._goal_hits = 0
@@ -1337,9 +1340,11 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         if self.goal_idx + 1 < n:
             print(f"[goal] reached {self.goal_idx + 1}/{n} '{name}' ({metric:.3g}); "
                   f"next: '{self.goal_sequence[self.goal_idx + 1]['name']}'")
+            self.goal_events.append((len(self.goal_log) - 1, self.goal_idx))
             self._set_goal(self.goal_idx + 1)
         elif self._goal_hits == self.goal_reached_steps:
             print(f"[goal] reached the last goal {n}/{n} '{name}' ({metric:.3g}); holding it")
+            self.goal_events.append((len(self.goal_log) - 1, self.goal_idx))
 
     def _goal_mu(self, i):
         """Posterior mean ``[1, Z]`` of goal ``i`` of the sequence, with its own condition."""

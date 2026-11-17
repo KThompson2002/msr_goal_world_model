@@ -534,12 +534,72 @@ class Evaluator():
             'saved_state': saved_state,
             'goal_idx': goal_idx,
             'goal_log': list(trainer.goal_log),
+            'goal_events': list(getattr(trainer, 'goal_events', [])),   # (frame, goal index) per goal reached
             'closed_loop_policy': 'teleop' if teleop else 'hardware',
             'teleop': teleop,
             'pred_len': pred_len,
         }
 
-    def plot_planner_objective(self, series, run_path, epoch=None, prefix='planner_objective', title=None):
+    @staticmethod
+    def _goal_markers(ax, goal_events, n_goals):
+        """Dotted vertical line (and goal label) at each frame where a goal was
+        reached; returns ``[(frame, line, text)]`` so a live plot can reveal each
+        one when the video reaches its frame."""
+        markers = []
+        for k, (step, g) in enumerate(goal_events):
+            line = ax.axvline(step, color='seagreen', linestyle=':', linewidth=2,
+                              label='goal reached' if k == 0 else None)
+            last = g + 1 >= n_goals
+            text = ax.text(step, 0.97, f"goal {g + 1} reached" if last else f"-> goal {g + 2}",
+                           transform=ax.get_xaxis_transform(), ha='right', va='top', rotation=90,
+                           fontsize=9, color='seagreen')
+            markers.append((step, line, text))
+        return markers
+
+    def _setup_obj_plots(self, fig, spec, series, goal_events, n_goals):
+        """One live objective plot per series in ``spec`` (a gridspec cell): median
+        over the CEM samples, 25-75% band, and the goal-reached markers."""
+        obj_plots = []
+        obj_gs = spec.subgridspec(1, len(series), wspace=0.3)
+        for k, (label, med, q25, q75) in enumerate(series):
+            obj_ax = fig.add_subplot(obj_gs[0, k])
+            obj_ax.set_xlim(0, max(len(med) - 1, 1))
+            lo, hi = float(np.nanmin(q25)), float(np.nanmax(q75))
+            pad = 0.05 * (hi - lo) if hi > lo else 1.0
+            obj_ax.set_ylim(lo - pad, hi + pad)
+            obj_ax.set_xlabel('Rollout step')
+            obj_ax.set_ylabel(label)
+            obj_ax.grid(True)
+            obj_line, = obj_ax.plot([], [], color='darkorchid', label='median over samples')
+            obj_dot, = obj_ax.plot([], [], 'o', color='darkorchid')
+            markers = self._goal_markers(obj_ax, goal_events, n_goals)
+            obj_ax.legend(loc='lower right', fontsize=8)   # before hiding: the legend copies the marker style
+            for _, line, text in markers:
+                line.set_visible(False)
+                text.set_visible(False)
+            # fill_between can't be updated in place; the band is redrawn each frame
+            obj_plots.append({'ax': obj_ax, 'line': obj_line, 'dot': obj_dot, 'band': None,
+                              'markers': markers,
+                              'label': label, 'med': med, 'q25': q25, 'q75': q75})
+        return obj_plots
+
+    @staticmethod
+    def _update_obj_plots(obj_plots, frame_idx):
+        steps = np.arange(frame_idx + 1)
+        for p in obj_plots:
+            p['line'].set_data(steps, p['med'][:frame_idx + 1])
+            p['dot'].set_data([frame_idx], [p['med'][frame_idx]])
+            if p['band'] is not None:
+                p['band'].remove()
+            p['band'] = p['ax'].fill_between(steps, p['q25'][:frame_idx + 1], p['q75'][:frame_idx + 1],
+                                             color='darkorchid', alpha=0.1)
+            p['ax'].set_title(f"{p['label']}: {p['med'][frame_idx]:.2f}")
+            for step, line, text in p['markers']:
+                line.set_visible(step <= frame_idx)
+                text.set_visible(step <= frame_idx)
+
+    def plot_planner_objective(self, series, run_path, epoch=None, prefix='planner_objective', title=None,
+                               goal_events=(), n_goals=0):
         """Plot the per-step planner objective(s) over a single rollout.
 
         Mirrors the training-time median-objective plot (``Plotter`` 'obj'
@@ -550,6 +610,8 @@ class Evaluator():
             series: ``(label, median, q25, q75)`` per objective, from
                 :meth:`_objective_series`; one stacked subplot each.
             title: figure title (the eval objective).
+            goal_events: ``(frame, goal index)`` per goal reached; a dotted line each.
+            n_goals: length of the goal sequence (labels the last goal's line).
         """
         if not series:
             return
@@ -558,6 +620,7 @@ class Evaluator():
             steps = list(range(len(med)))
             ax.plot(steps, med, label='median over samples', color='darkorchid')
             ax.fill_between(steps, q25, q75, color='darkorchid', alpha=0.1, label='25-75% of samples')
+            self._goal_markers(ax, goal_events, n_goals)
             ax.set_xlabel('Rollout step')
             ax.set_ylabel(f'{label} (mean over horizon)')
             ax.set_title(f'{label} over rollout')
@@ -656,19 +719,119 @@ class Evaluator():
             closed_loop: If True, feed ground-truth observations back into the
                 model window. If False, feed the model's predicted next frame
                 (open-loop rollout).
+
+        ``closed_loop.simple: True`` renders the compact layout instead
+        (:meth:`_animate_simple`): the camera video, true / predicted next frame
+        and current goal, and the live objective underneath.
         """
         data = self._collect_planner_rollout(trainer, max_steps, closed_loop, env_reset_seed)
         if not data['true_frames']:
             print('No frames recorded; nothing to render')
             return data['saved_state']
+        closed_loop_policy = data['closed_loop_policy']
+        series = self._objective_series(trainer, data)
+        title = self._objective_title(trainer, data)
+        goal_events = data.get('goal_events') or []
+        n_goals = len(getattr(trainer, 'goal_sequence', None) or [])
+
+        simple = bool(trainer.config.get('closed_loop', {}).get('simple', False))
+        vid_name = (('CL_' if closed_loop else 'vis_OL_') + closed_loop_policy
+                    + ('_simple' if simple else '') + f'_{trainer.curr_epoch}.mp4')
+        animate = self._animate_simple if simple else self._animate_full
+        animate(trainer, data, series, title, run_path, vid_name)
+
+        # Graph the planner objective(s) over the rollout (median + 25/75 band)
+        if data.get('teleop'):
+            prefix = 'teleop_objective'
+        else:
+            prefix = 'goal_objective' if [s[0] for s in series] == ['Goal KL'] else 'planner_objective'
+        self.plot_planner_objective(series, run_path, epoch=trainer.curr_epoch,
+                                    prefix=prefix, title=title, goal_events=goal_events, n_goals=n_goals)
+        if n_goals > 1 and data.get('goal_log'):
+            # Goal sequence: which goal each frame targeted and its reached metric
+            idx, metric = zip(*data['goal_log'])
+            path = run_path / f'goal_progress_{trainer.curr_epoch}.pt'
+            torch.save({'goal_idx': torch.tensor(idx), 'metric': torch.tensor(metric),
+                        'reached_at': torch.tensor([s for s, _ in goal_events], dtype=torch.long),
+                        'names': [g['name'] for g in trainer.goal_sequence],
+                        'reached_by': trainer.goal_reached_by,
+                        'threshold': trainer.goal_reached_threshold}, path)
+            print(f"Saved goal progress to {path} (got as far as goal {max(idx) + 1} of {n_goals})")
+        return data['saved_state']
+
+    def _goal_at(self, trainer, data, frame_idx):
+        """``(goal dict, label)`` of the goal frame ``frame_idx`` targeted."""
+        goal_seq = getattr(trainer, 'goal_sequence', None) or []
+        step_goal = data.get('goal_idx') or []
+        i = step_goal[frame_idx] if frame_idx < len(step_goal) else None
+        if i is None or not goal_seq:
+            return ({'image': trainer.goal_image, 'ee_pos': getattr(trainer, 'goal_ee_pos', None)}, "Goal")
+        return goal_seq[i], (f"Goal {i + 1}/{len(goal_seq)}" if len(goal_seq) > 1 else "Goal")
+
+    def _animate_simple(self, trainer, data, series, title, run_path, vid_name):
+        """Compact eval video: the camera's full-res video in one big tile; to its
+        right the true next frame, the model's predicted next frame and the
+        current (sub)goal; the live objective plot(s) along the bottom."""
+        true_frames = data['true_frames']
+        pred_sequences = data['pred_sequences']
+        goal_image = getattr(trainer, 'goal_image', None)
+        goal_events = data.get('goal_events') or []
+        n_goals = len(getattr(trainer, 'goal_sequence', None) or [])
+        n = len(true_frames)
+
+        def rgb(x):
+            return x.squeeze(0)[:3].permute(1, 2, 0).detach().cpu().numpy()
+
+        fig = plt.figure(figsize=(13, 10 if series else 7.5), layout='constrained')
+        gs = fig.add_gridspec(3 + (1 if series else 0), 2, width_ratios=[3, 1],
+                              height_ratios=[1, 1, 1] + ([1.4] if series else []))
+        fig.suptitle(title, fontsize=13, fontweight='bold')
+
+        main_ax = fig.add_subplot(gs[0:3, 0])
+        side = [fig.add_subplot(gs[r, 1]) for r in range(3)]
+        for a in (main_ax, *side):
+            a.axis('off')
+        main_im = main_ax.imshow(rgb(true_frames[0]))
+        blank_small = np.zeros_like(rgb(pred_sequences[0][0]))
+        true_next_im = side[0].imshow(rgb(true_frames[1]) if n > 1 else rgb(true_frames[0]) * 0)
+        pred_next_im = side[1].imshow(blank_small)
+        side[0].set_title("True next (t+1)")
+        side[1].set_title("Predicted next (t+1)")
+        if goal_image is not None:
+            goal_im = side[2].imshow(rgb(goal_image))
+        else:
+            side[2].text(0.5, 0.5, 'no goal', ha='center', va='center', transform=side[2].transAxes)
+            side[2].set_title("Goal")
+
+        obj_plots = self._setup_obj_plots(fig, gs[3, :], series, goal_events, n_goals) if series else []
+
+        def update(frame_idx):
+            main_ax.set_title(f"Camera, t={frame_idx}", fontsize=13)
+            main_im.set_data(rgb(true_frames[frame_idx]))
+            if frame_idx + 1 < n:
+                true_next_im.set_data(rgb(true_frames[frame_idx + 1]))
+            else:
+                true_next_im.set_data(rgb(true_frames[frame_idx]) * 0)   # past the end of the rollout
+            pred_next_im.set_data(rgb(pred_sequences[frame_idx][0]))
+            if goal_image is not None:
+                goal, label = self._goal_at(trainer, data, frame_idx)
+                goal_im.set_data(rgb(goal['image']))
+                side[2].set_title(label)
+            self._update_obj_plots(obj_plots, frame_idx)
+
+        ani = FuncAnimation(fig, update, frames=n, interval=5.)
+        self._save_animation(ani, FFMpegWriter(fps=20), run_path, vid_name)
+        plt.close(fig)
+
+    def _animate_full(self, trainer, data, series, title, run_path, vid_name):
+        """Full eval video: decoder output / encoder input over the prediction
+        horizon per camera, the goal, and the live objective plot(s)."""
         true_frames = data['true_frames']
         recon_frames = data['recon_frames']
         pred_sequences = data['pred_sequences']
         pred_len = data['pred_len']
-        closed_loop_policy = data['closed_loop_policy']
-
-        series = self._objective_series(trainer, data)
-        title = self._objective_title(trainer, data)
+        goal_events = data.get('goal_events') or []
+        n_goals = len(getattr(trainer, 'goal_sequence', None) or [])
 
         # Two image rows (decoder output / encoder input) per camera view, plus a
         # bottom row with the goal (image + EE pose) and one live plot per objective
@@ -710,8 +873,6 @@ class Evaluator():
 
         # Goal reference in the bottom-left corner, its EE pose underneath.
         # A goal sequence shows the goal each step was planning toward.
-        goal_seq = getattr(trainer, 'goal_sequence', None) or []
-        step_goal = data.get('goal_idx') or []
         goal_extra_ims = []   # the goal's extra-camera images, next to its main image
         if goal_image is not None:
             goal_ax = fig.add_subplot(gs[img_rows, 0])
@@ -727,13 +888,11 @@ class Evaluator():
                 goal_extra_ims.append(a.imshow(blank_extra))
 
         def show_goal(frame_idx):
-            i = step_goal[frame_idx] if frame_idx < len(step_goal) else None
-            goal = goal_seq[i] if i is not None else {'image': goal_image, 'ee_pos': getattr(trainer, 'goal_ee_pos', None)}
+            goal, label = self._goal_at(trainer, data, frame_idx)
             goal_im.set_data(goal['image'][:3].permute(1, 2, 0).detach().cpu().numpy())
             for k, im in enumerate(goal_extra_ims):
                 im.set_data(goal['image'][3 + 3 * k:6 + 3 * k].permute(1, 2, 0).detach().cpu().numpy())
-            goal_ax.set_title(f"Goal {i + 1}/{len(goal_seq)}" if len(goal_seq) > 1 and i is not None
-                              else "Goal")
+            goal_ax.set_title(label)
             ee = goal['ee_pos']
             goal_pose.set_text('EE pose unknown' if ee is None
                                else f"EE x {ee[0]:.3f}, y {ee[1]:.3f}, z {ee[2]:.3f} m")
@@ -744,22 +903,8 @@ class Evaluator():
         # One live plot per objective: median over the CEM samples with their 25-75% band
         obj_plots = []
         if show_obj:
-            obj_gs = gs[img_rows, 1 + len(goal_extra_ims) if goal_image is not None else 0:].subgridspec(1, len(series), wspace=0.3)
-            for k, (label, med, q25, q75) in enumerate(series):
-                obj_ax = fig.add_subplot(obj_gs[0, k])
-                obj_ax.set_xlim(0, max(len(med) - 1, 1))
-                lo, hi = float(q25.min()), float(q75.max())
-                pad = 0.05 * (hi - lo) if hi > lo else 1.0
-                obj_ax.set_ylim(lo - pad, hi + pad)
-                obj_ax.set_xlabel('Rollout step')
-                obj_ax.set_ylabel(label)
-                obj_ax.grid(True)
-                obj_line, = obj_ax.plot([], [], color='darkorchid', label='median over samples')
-                obj_dot, = obj_ax.plot([], [], 'o', color='darkorchid')
-                obj_ax.legend(loc='upper right')
-                # fill_between can't be updated in place; the band is redrawn each frame
-                obj_plots.append({'ax': obj_ax, 'line': obj_line, 'dot': obj_dot, 'band': None,
-                                  'label': label, 'med': med, 'q25': q25, 'q75': q75})
+            obj_spec = gs[img_rows, 1 + len(goal_extra_ims) if goal_image is not None else 0:]
+            obj_plots = self._setup_obj_plots(fig, obj_spec, series, goal_events, n_goals)
         plt.tight_layout()
 
         def update(frame_idx):
@@ -797,39 +942,11 @@ class Evaluator():
                     else:
                         extra_ims[k][j][1].set_data(blank_extra)
 
-            steps = np.arange(frame_idx + 1)
-            for p in obj_plots:
-                p['line'].set_data(steps, p['med'][:frame_idx + 1])
-                p['dot'].set_data([frame_idx], [p['med'][frame_idx]])
-                if p['band'] is not None:
-                    p['band'].remove()
-                p['band'] = p['ax'].fill_between(steps, p['q25'][:frame_idx + 1], p['q75'][:frame_idx + 1],
-                                                 color='darkorchid', alpha=0.1)
-                p['ax'].set_title(f"{p['label']}: {p['med'][frame_idx]:.2f}")
+            self._update_obj_plots(obj_plots, frame_idx)
 
         ani = FuncAnimation(fig, update, frames=len(true_frames), interval=5.)
-        writer = FFMpegWriter(fps=20)
-        vid_name = ('CL_' if closed_loop else 'vis_OL_') + closed_loop_policy + f'_{trainer.curr_epoch}.mp4'
-        self._save_animation(ani, writer, run_path, vid_name)
+        self._save_animation(ani, FFMpegWriter(fps=20), run_path, vid_name)
         plt.close(fig)
-
-        # Graph the planner objective(s) over the rollout (median + 25/75 band)
-        if data.get('teleop'):
-            prefix = 'teleop_objective'
-        else:
-            prefix = 'goal_objective' if [s[0] for s in series] == ['Goal KL'] else 'planner_objective'
-        self.plot_planner_objective(series, run_path, epoch=trainer.curr_epoch,
-                                    prefix=prefix, title=title)
-        if len(getattr(trainer, 'goal_sequence', None) or []) > 1 and data.get('goal_log'):
-            # Goal sequence: which goal each frame targeted and its reached metric
-            idx, metric = zip(*data['goal_log'])
-            path = run_path / f'goal_progress_{trainer.curr_epoch}.pt'
-            torch.save({'goal_idx': torch.tensor(idx), 'metric': torch.tensor(metric),
-                        'names': [g['name'] for g in trainer.goal_sequence],
-                        'reached_by': trainer.goal_reached_by,
-                        'threshold': trainer.goal_reached_threshold}, path)
-            print(f"Saved goal progress to {path} (got as far as goal {max(idx) + 1} of {len(trainer.goal_sequence)})")
-        return data['saved_state']
 
     # ------------------------------------------------------------------
     # Final paper-quality single-panel video of the true rollout only.
