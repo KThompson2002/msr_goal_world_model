@@ -117,27 +117,38 @@ def plot_goal(model, cfg, data_cfg, goal_file, args, out):
         extras = {v: g[f'image_{v}'] for v in extra_cfgs}
     x = stack_views(preprocess(raw, data_cfg), extras, extra_cfgs)[None, None].to(device)   # [1, 1, 3V, h, w]
     # As the trainer's _set_goal: fields of [x, y, z, finger] (cond_fields may include the finger)
+    with np.load(goal_file) as g:
+        raw, ee_pos = g['image'], g['ee_pos'].astype(np.float32)
+        finger = float(g['finger']) if 'finger' in g.files else None
+    x = preprocess(raw, data_cfg)[None, None].to(device)                         # [1, 1, 3, h, w]
+    # c = torch.as_tensor(ee_pos[cond_fields(cfg)], device=device)[None] if model.cond_size else None
     c = cond_state(cond_fields(cfg), ee_pos, finger, effort).to(device)[None] if model.cond_size else None
 
     mu, log_var, _ = model.encode_posterior(x, cond=None if c is None else c[:, None])
     mu, log_var = mu[:, -1], log_var[:, -1]                                     # [1, Z], as _encode_goal
-    std = torch.exp(0.5 * log_var).clamp(1e-5, 1e5)                            # as reparameterize
+    std = torch.exp(0.5 * log_var).clamp(1e-5, 1e5)   
+    var = torch.exp(log_var)[0]                         # as reparameterize
     mean_img = decode(model, mu, c)[0]
     rows = {s: decode(model, mu + s * std * torch.randn(args.n, mu.shape[-1], device=device), c)
             for s in args.scales}
+    # plus, minus, effect = shift_traversal(model, mu, c, mean_img, args.shift)
+    shift_imgs = {sign: shifted_samples(model, mu, std, c, sign * args.shift, args.n)
+                    for sign in (+1, -1)}
     sweep = sweep_conditions(cfg, args.sweep, device) if c is not None and args.sweep > 1 else None
     if c is not None and args.sweep > 1 and sweep is None:
         print('No condition sweep: the run config has no 2D vae.cond_low/cond_high')
 
     sweep_rows = args.sweep if sweep is not None else 0
-    n_rows = 1 + len(rows) + sweep_rows
+    shift_row = 1 + len(rows)
+    # n_rows = 1 + len(rows) + sweep_rows
+    n_rows = shift_row + 2 + sweep_rows
     cols = max(args.n, 3, sweep_rows)
     fig = plt.figure(figsize=(1.2 * cols + 5.0, 1.35 * n_rows + 0.8))
     gs = fig.add_gridspec(n_rows, cols + 3, width_ratios=[1] * cols + [0.2, 1.8, 1.8])
 
     show(fig.add_subplot(gs[0, 0]), x[0, 0], f'goal\nEE y {ee_pos[1]:.3f}, z {ee_pos[2]:.3f} m')
     show(fig.add_subplot(gs[0, 1]), mean_img, 'decoded mean')
-    err = side_by_side((mean_img - x[0, 0]).abs()).mean(0)
+    err = (mean_img - x[0, 0]).abs().mean(0)
     ax = fig.add_subplot(gs[0, 2])
     ax.imshow(err.cpu().numpy(), cmap='magma', vmin=0, vmax=0.5)
     ax.set_xticks([])
@@ -148,35 +159,72 @@ def plot_goal(model, cfg, data_cfg, goal_file, args, out):
         for j, img in enumerate(imgs):
             show(fig.add_subplot(gs[r, j]), img, f'scale {s:g}' if j == 0 else None)
 
+    # if sweep is not None:
+    #     # z fixed at the mean, condition varied: does the decoder draw the arm from c?
+    #     imgs = decode(model, mu.expand(len(sweep), -1), sweep)
+    #     for i, (img, cc) in enumerate(zip(imgs, sweep)):
+    #         r, j = divmod(i, args.sweep)
+    #         show(fig.add_subplot(gs[1 + len(rows) + r, j]), img, f'c ({cc[0]:.2f}, {cc[1]:.2f})')
+
+    # NEW: one dim shifted at a time, the dims the decoder responds to most; same dim per column
+    # shown = torch.argsort(effect, descending=True)[:cols].tolist()
+    for r, (sign, imgs) in enumerate(shift_imgs.items(), start=shift_row):
+        for j, img in enumerate(imgs):
+            delta = (img - mean_img).abs().mean()                          # vs the unshifted decode(mu)
+            head = f'mu {"+" if sign > 0 else "-"}{args.shift:g} (all dims)\n' if j == 0 else ''
+            show(fig.add_subplot(gs[r, j]), img, f'{head}Δ{delta:.3f}')
+
     if sweep is not None:
         # z fixed at the mean, condition varied: does the decoder draw the arm from c?
         imgs = decode(model, mu.expand(len(sweep), -1), sweep)
         for i, (img, cc) in enumerate(zip(imgs, sweep)):
             r, j = divmod(i, args.sweep)
-            show(fig.add_subplot(gs[1 + len(rows) + r, j]), img, f'c ({cc[0]:.2f}, {cc[1]:.2f})')
+            show(fig.add_subplot(gs[shift_row + 2 + r, j]), img,                 # NEW: start below the shift rows
+                f'c ({cc[0]:.2f}, {cc[1]:.2f})')
+
 
     # Side panels: where the samples differ, and which latent dims carry anything
     side = slice(1, max(2, min(1 + len(rows), n_rows)))
     ref = rows[1.0] if 1.0 in rows else next(iter(rows.values()))
     ax = fig.add_subplot(gs[side, cols + 1])
-    im = ax.imshow(side_by_side(ref.std(0)).mean(0).cpu().numpy(), cmap='viridis')
+    im = ax.imshow(ref.std(0).mean(0).cpu().numpy(), cmap='viridis')
     ax.set_xticks([])
     ax.set_yticks([])
     ax.set_title(f'pixel std over samples\n(scale {1.0 if 1.0 in rows else next(iter(rows)):g})', fontsize=7)
     fig.colorbar(im, ax=ax, fraction=0.046)
 
     kl = (0.5 * (std ** 2 + mu ** 2 - 1) - torch.log(std))[0]                  # per dim, vs N(0, 1)
-    order = torch.argsort(kl, descending=True)
-    ax = fig.add_subplot(gs[side, cols + 2])
-    ax.bar(range(len(kl)), kl[order].clamp_min(1e-6).cpu().numpy(), color='tab:blue', label='KL to N(0,1)')
-    ax.plot(range(len(kl)), std[0, order].cpu().numpy(), 'k.', ms=3, label='std')
-    ax.set_yscale('log')
-    ax.set_xlabel('latent dim (sorted by KL)', fontsize=7)
-    ax.set_title(f'total KL {kl.sum():.2f} nats; {int((kl > 0.1).sum())}/{len(kl)} dims > 0.1', fontsize=7)
-    ax.tick_params(labelsize=6)
-    ax.legend(fontsize=6)
+    # order = torch.argsort(kl, descending=True)
+    # ax = fig.add_subplot(gs[side, cols + 2])
+    # ax.bar(range(len(kl)), kl[order].clamp_min(1e-6).cpu().numpy(), color='tab:blue', label='KL to N(0,1)')
+    # ax.plot(range(len(kl)), std[0, order].cpu().numpy(), 'k.', ms=3, label='std')
+    # ax.set_yscale('log')
+    # ax.set_xlabel('latent dim (sorted by KL)', fontsize=7)
+    # ax.set_title(f'total KL {kl.sum():.2f} nats; {int((kl > 0.1).sum())}/{len(kl)} dims > 0.1', fontsize=7)
+    # ax.tick_params(labelsize=6)
+    # ax.legend(fontsize=6)
+
+    mu_np, var_np = mu[0].cpu().numpy(), var.cpu().numpy()
+    half = (len(var_np) + 1) // 2
+    for k, dims in enumerate((range(half), range(half, len(var_np)))):
+        latent_table(fig.add_subplot(gs[shift_row:n_rows, cols + 1 + k]), mu_np, var_np, dims,set(),
+                    title='q(z | goal): mu, var = exp(log_var)' if k == 0 else None)
 
     fig.suptitle(f'{goal_file.stem}: samples from q(z | goal)', fontsize=10)
+    fig.savefig(out, dpi=120, bbox_inches='tight')
+    plt.close(fig)
+    print(f'Saved {out} (total KL to prior {kl.sum():.3f} nats, '
+        f'{int((kl > 0.1).sum())}/{len(kl)} dims > 0.1, mean std {std.mean():.3f})')
+    print(f'  var = exp(log_var): mean {var.mean():.2e}, min {var.min():.2e}, max {var.max():.2e}')
+    # print(f'  shift ±{args.shift:g}, strongest dims: '
+    #     + ', '.join(f'd{d} Δ{effect[d]:.3f}' for d in shown))
+    for sign, imgs in shift_imgs.items():
+        d = (imgs - mean_img).abs().mean((1, 2, 3))
+        print(f'  mu {"+" if sign > 0 else "-"}{args.shift:g} (all dims): Δ mean {d.mean():.4f}, '
+            f'spread across samples {d.std():.4f}')
+
+
+    # fig.suptitle(f'{goal_file.stem}: samples from q(z | goal)', fontsize=10)
     fig.savefig(out, dpi=120, bbox_inches='tight')
     plt.close(fig)
     print(f'Saved {out} (total KL to prior {kl.sum():.3f} nats, '
@@ -195,6 +243,7 @@ def main():
     parser.add_argument('--sweep', type=int, default=4,
                         help='Condition grid side for a conditional model (0: off).')
     parser.add_argument('--seed', type=int, default=0)
+    parser.add_argument('--shift', type=float, default=0.2, help='Mean shift per latent dim for the two traversal rows (absolute units).')
     args = parser.parse_args()
 
     torch.manual_seed(args.seed)
