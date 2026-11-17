@@ -22,6 +22,7 @@ File contents::
     image          (H, W, 3) uint8   native RGB frame
     ee_pos         (3,) float32      measured EE [x, y, z] in base_link
     finger         () float32        measured finger joint position (NaN if unknown)
+    finger_effort  () float32        measured gripper effort, ~% max current (NaN if unknown)
     image_<name>   (h, w, 3) uint8   per extra camera (hardware.extra_cameras / the library's
                                      images_<name>), the frame taken with ``image``; previewed
                                      as <goal>_<name>.png. Multi-camera models need them.
@@ -64,9 +65,10 @@ def from_library(name, episode, step):
     meta = {'source': 'library', 'library': name, 'episode': episode, 'file': entry['file'],
             'step': step, 'recording': library.recording}
     finger = float(data['finger'][step]) if 'finger' in data else float('nan')
+    effort = float(data['finger_effort'][step]) if 'finger_effort' in data else float('nan')
     # Extra cameras recorded with this frame (skipped where none had arrived)
     extras = {n: data[f'images_{n}'][step] for n in extra_names(data) if data[f'valid_{n}'][step]}
-    return data['images'][step], data['ee_pos'][step], finger, meta, extras
+    return data['images'][step], data['ee_pos'][step], finger, effort, meta, extras
 
 
 def live_extras(info):
@@ -119,11 +121,12 @@ def from_live(config_name, local, home):
         # ee_pos = env.step(None)[0]
         obs, _, _, _, info = env.step(None)
         ee_pos, finger = obs, float((info or {}).get('finger', np.nan))
+        effort = float((info or {}).get('finger_effort', np.nan))
 
         if image is None:
             raise RuntimeError('Could not read a frame from the camera')
         # render(native=True) also took the extra cameras' native frames; step returns them
-        return image, ee_pos, finger, live_meta(env, hw_cfg, config_name, image), live_extras(info)
+        return image, ee_pos, finger, effort, live_meta(env, hw_cfg, config_name, image), live_extras(info)
 
 
 def stream_live(config_name, local, home, every, count, out_dir):
@@ -153,13 +156,14 @@ def stream_live(config_name, local, home, every, count, out_dir):
                 obs, _, _, _, info = env.step(None)
                 ee_pos = np.asarray(obs, dtype=np.float32).reshape(3)
                 finger = float((info or {}).get('finger', np.nan))
+                effort = float((info or {}).get('finger_effort', np.nan))
                 if image is None or not np.any(ee_pos):
                     print(f'  t {tick - t0:5.1f}s: no frame or EE position (failed TF read); skipped')
                     continue
                 meta = live_meta(env, hw_cfg, config_name, image, source='live_stream')
                 meta.update(index=saved, t=round(tick - t0, 3))
                 # save_goal(out_dir / f'{saved:03d}.npz', image, ee_pos, meta)
-                save_goal(out_dir / f'{saved:03d}.npz', image, ee_pos, finger, meta, live_extras(info))
+                save_goal(out_dir / f'{saved:03d}.npz', image, ee_pos, finger, effort, meta, live_extras(info))
                 saved += 1
         except KeyboardInterrupt:
             pass
@@ -168,7 +172,7 @@ def stream_live(config_name, local, home, every, count, out_dir):
         print(f'Saved {saved} goals to {out_dir}')
 
 
-def save_goal(out, image, ee_pos, finger, meta, extras=None):
+def save_goal(out, image, ee_pos, finger, effort, meta, extras=None):
     """Write one goal (``.npz``) and its ``.png`` preview(s); ``extras``: ``{camera: RGB frame}``."""
     extras = extras or {}
     meta['created'] = datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
@@ -177,7 +181,8 @@ def save_goal(out, image, ee_pos, finger, meta, extras=None):
     # np.savez_compressed(out, image=np.asarray(image, dtype=np.uint8), ee_pos=ee_pos,
     #                     meta=np.array(json.dumps(meta)))
     np.savez_compressed(out, image=np.asarray(image, dtype=np.uint8), ee_pos=ee_pos,
-                        finger=np.float32(finger), meta=np.array(json.dumps(meta)),
+                        finger=np.float32(finger), finger_effort=np.float32(effort),
+                        meta=np.array(json.dumps(meta)),
                         **{f'image_{n}': np.asarray(f, dtype=np.uint8) for n, f in extras.items()})
     cv2.imwrite(str(out.with_suffix('.png')), cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
     for n, f in extras.items():
@@ -231,15 +236,15 @@ def main():
         parser.error(f'{out} exists; use --force to overwrite')
 
     if args.live:
-        image, ee_pos, finger, meta, extras = from_live(args.config, args.local, home=not args.no_home)
+        image, ee_pos, finger, effort, meta, extras = from_live(args.config, args.local, home=not args.no_home)
     else:
-        image, ee_pos, finger, meta, extras = from_library(args.library, args.episode, args.step)
+        image, ee_pos, finger, effort, meta, extras = from_library(args.library, args.episode, args.step)
     if not np.isfinite(finger):
         print('WARNING: no finger reading; this goal cannot be used with the finger in vae.cond_fields')
     ee_pos = np.asarray(ee_pos, dtype=np.float32).reshape(3)
     if not np.any(ee_pos):
         raise RuntimeError('EE position is all zeros (TF lookup failed); not saving this goal')
-    save_goal(out, image, ee_pos, finger, meta, extras)
+    save_goal(out, image, ee_pos, finger, effort, meta, extras)
 
 
 if __name__ == '__main__':

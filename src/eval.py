@@ -192,7 +192,7 @@ class Evaluator():
         # CVAE condition per frame_buffer frame: the measured EE position (hardware obs)
         fields = cond_fields(trainer.config)
         # cond_buffer = [torch.as_tensor(np.asarray(obs)[fields], dtype=torch.float32)] * past_len if fields else None
-        cond_buffer = [cond_state(fields, obs, info['finger'])] * past_len if fields else None
+        cond_buffer = [cond_state(fields, obs, info['finger'], info['finger_effort'])] * past_len if fields else None
 
         if closed_loop_policy in ['informative', 'maxdyn', 'pixel', 'goal']:
             trainer._init_cem_mu_sig()
@@ -208,6 +208,10 @@ class Evaluator():
                 mu, costs, sigma = trainer._sample_cem(frame_buffer[-past_len:], mu=mu, sigma=sigma,
                                                        cond_buffer=cond_buffer[-past_len:] if fields else None)
                 action_seq = mu.clone()
+                mu[:-1] = mu[1:].clone()
+                mu[-1] = trainer.init_control[0]
+                sigma[:-1] = sigma[1:].clone()
+                sigma[-1] = trainer.sigma_init
                 plan_obj_vals.append(costs[0].clone().cpu().item())
                 cem_costs.append(costs.detach().cpu())
                 if mixed:
@@ -236,13 +240,13 @@ class Evaluator():
                     time.sleep(1.0 / env.control_freq)
                 # time.sleep(1.0 / env.control_freq)
                 env_rew.append(rew)
-                
+
             next_render_raw = env.render()
             if fields:
                 # Position where next_render_raw was taken; step(None) only reports
                 # next_cond = torch.as_tensor(np.asarray(env.step(None)[0])[fields], dtype=torch.float32)
                 o, _, _, _, info = env.step(None)   # position where next_render_raw was taken; only reports
-                next_cond = cond_state(fields, o, info['finger'])
+                next_cond = cond_state(fields, o, info['finger'], info['finger_effort'])
 
 
 
@@ -336,7 +340,7 @@ class Evaluator():
 
         def measured(o, info):
             # return torch.as_tensor(np.asarray(o)[fields], dtype=torch.float32)
-            return cond_state(fields, o, info['finger'])
+            return cond_state(fields, o, info['finger'], info['finger_effort'])
 
         model.eval()
         obs, _ = env.reset()
@@ -393,6 +397,12 @@ class Evaluator():
                         cond_buffer=cond_buffer[-past_len:] if fields else None)
                     cem_times.append(time.time() - tic)
                     act = mu[0].clone()
+                    plan = mu.clone()   # the plan act came from, for the prediction video
+                    # Shift the plan for the next step's warm start
+                    mu[:-1] = mu[1:].clone()
+                    mu[-1] = trainer.init_control[0]
+                    sigma[:-1] = sigma[1:].clone()
+                    sigma[-1] = trainer.sigma_init
 
                 # Wait out the control period (start to start, so render/step time
                 # doesn't add to it), then capture frame k right before its action starts
@@ -450,7 +460,7 @@ class Evaluator():
                         obj_terms.append({k: v.detach().cpu() for k, v in trainer.last_obj_terms.items()})
                     saved_state[step_idx] = torch.as_tensor(
                         [*np.asarray(obs)[:3], *act.cpu().numpy(), best], dtype=torch.float32)
-                    action_seq = mu[:-1]   # the sent action, then the rest of the shifted plan
+                    action_seq = plan   # the sent action, then the rest of its plan
                 env_rew.append(rew)
 
                 # Model prediction from frame k over the actions that follow it

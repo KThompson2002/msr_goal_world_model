@@ -18,6 +18,7 @@ Enabled with ``hardware.log_states: True``. Saved as a dict of tensors::
     t        (N,) float64          time.time() when the action was sent
     gripper_target (N,) int64      +1 open / -1 closed target in effect, 0 without a gripper
     finger   (N,) float32          measured joint_gripper_finger_left position (NaN if unknown)
+    finger_effort (N,) float32     measured gripper effort, ~% max current (NaN if unknown)
     phase    list[str]             'scan' | 'rollout' | 'teleop'
 
 plus, with ``hardware.extra_cameras``, ``images_<name>``, ``valid_<name>``,
@@ -81,6 +82,7 @@ class StateLog:
             't': float(t),
             'gripper_target': int(info.get('gripper_target', 0)),
             'finger': float(info.get('finger', np.nan)),
+            'finger_effort': float(info.get('finger_effort', np.nan)),
             'phase': phase,
             'extra': extra_record(info),
         })
@@ -112,6 +114,7 @@ class StateLog:
                 't': float(d['t'][i]),
                 'gripper_target': int(d['gripper_target'][i]),
                 'finger': float(d['finger'][i]),
+                'finger_effort': float(d['finger_effort'][i]) if 'finger_effort' in d else np.nan,
                 'phase': d['phase'][i],
                 'extra': extra_record(extra_info(d, i, names)),
             })
@@ -134,6 +137,7 @@ class StateLog:
             't': torch.tensor([x['t'] for x in r], dtype=torch.float64),
             'gripper_target': torch.tensor([x['gripper_target'] for x in r], dtype=torch.int64),
             'finger': torch.tensor([x['finger'] for x in r], dtype=torch.float32),
+            'finger_effort': torch.tensor([x['finger_effort'] for x in r], dtype=torch.float32),
             'phase': [x['phase'] for x in r],
             **{k: torch.from_numpy(v) for k, v in stack_extra([x['extra'] for x in r]).items()},
         }, path)

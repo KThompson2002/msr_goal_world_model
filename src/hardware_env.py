@@ -250,6 +250,7 @@ class StretchHardwareEnv(Node):
         self._grip_dir = 0                  # velocity mode: +1 opening, -1 closing, 0 stopped
         self._grip_cmd = 0.0                # velocity mode: commanded g (pre-deadband), as recorded
         self._finger = np.nan               # measured finger joint position
+        self._finger_effort = np.nan        # measured gripper effort (~% max current, negative closing)
         self._teleop_started = threading.Event()
         # Time integral of the published velocity (and velocity-mode gripper
         # direction, scaled to max_speed), for take_applied()
@@ -450,7 +451,10 @@ class StretchHardwareEnv(Node):
 
     def _joint_cb(self, msg):
         if FINGER_JOINT in msg.name:
-            self._finger = float(msg.position[msg.name.index(FINGER_JOINT)])
+            i = msg.name.index(FINGER_JOINT)
+            self._finger = float(msg.position[i])
+            if len(msg.effort) > i:
+                self._finger_effort = float(msg.effort[i])
 
     # ---- env interface ----
 
@@ -468,6 +472,7 @@ class StretchHardwareEnv(Node):
                     'gripper_target': int(self._grip_target) if self.gripper else 0,
                     'grip_dir': int(self._grip_dir) if self.grip_velocity else 0,
                     'finger': self._finger,
+                    'finger_effort': self._finger_effort,
                     'frame_age': float(self.last_frame_age)}
         if self.extra_cameras:
             with self._extra_lock:   # frames of the render() before this step, handed out once

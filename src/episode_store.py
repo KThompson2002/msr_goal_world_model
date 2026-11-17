@@ -20,6 +20,7 @@ Each episode holds T records:
     ee_pos          (T, 3) float32        measured EE [x, y, z] in base_link (zeros if TF failed)
     gripper_target  (T,) int64            +1 open / -1 closed, 0 without a gripper
     finger          (T,) float32          measured finger joint position (NaN if unknown)
+    finger_effort   (T,) float32          measured gripper effort, ~% max current (NaN if unknown)
     t               (T,) float64          time.time() when action k was sent
     frame_age       (T,) float32          s between frame k's capture and its read (NaN if unknown)
 
@@ -238,6 +239,7 @@ class EpisodeRecorder:
             'action': np.asarray(action, dtype=np.float32).copy(),
             'gripper_target': int(info.get('gripper_target', 0)),
             'finger': float(info.get('finger', np.nan)),
+            'finger_effort': float(info.get('finger_effort', np.nan)),
             't': float(t),
             'frame_age': float(info.get('frame_age', np.nan)),
             'extra': extra_record(info),
@@ -258,6 +260,7 @@ class EpisodeRecorder:
             'action': np.stack([x['action'] for x in r]),
             'gripper_target': np.array([x['gripper_target'] for x in r], dtype=np.int64),
             'finger': np.array([x['finger'] for x in r], dtype=np.float32),
+            'finger_effort': np.array([x['finger_effort'] for x in r], dtype=np.float32),
             't': np.array([x['t'] for x in r], dtype=np.float64),
             'frame_age': np.array([x['frame_age'] for x in r], dtype=np.float32),
             **stack_extra([x['extra'] for x in r]),

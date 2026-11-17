@@ -816,20 +816,22 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
             elite_idxs = costs.argsort()[-num_elites:]      # TODO: Is sorting afterwards the most optimal way?
             elite_seqs = action_samples[elite_idxs]
 
+            new_mu = elite_seqs.mean(dim=0)
+            new_sigma = elite_seqs.std(dim=0, unbiased=False)
             # Update CEM distribution parameters
             # take mean and stddev across elite sequences at each time step
-            new_mu = torch.stack([torch.mean(torch.stack([seq[t] for seq in elite_seqs], dim=0), dim=0) for t in range(self.plan_horizon)], dim=0)
+            # new_mu = torch.stack([torch.mean(torch.stack([seq[t] for seq in elite_seqs], dim=0), dim=0) for t in range(self.plan_horizon)], dim=0)
             # new_sigma = torch.stack([torch.std(torch.stack([seq[t] for seq in elite_seqs], dim=0), dim=0) for t in range(self.plan_horizon)], dim=0)
-            new_sigma = 1 / len(new_mu - 1) * torch.stack([torch.sum(torch.stack([torch.sqrt((seq[t] - new_mu[t])**2) for seq in elite_seqs], dim=0), dim=0) for t in range(self.plan_horizon)], dim=0)
+            # new_sigma = 1 / len(new_mu - 1) * torch.stack([torch.sum(torch.stack([torch.sqrt((seq[t] - new_mu[t])**2) for seq in elite_seqs], dim=0), dim=0) for t in range(self.plan_horizon)], dim=0)
             mu = self.alpha * mu + (1 - self.alpha) * new_mu
             mu = torch.clamp(mu, act_low, act_high)
             sigma = torch.nan_to_num(self.alpha * sigma + (1 - self.alpha) * new_sigma, nan=self.sigma_min)
             sigma = torch.clamp(sigma, min=self.sigma_min)
 
-        mu[:-1] = mu[1:].clone()  # shift mean sequence left
-        mu[-1] = self.init_control[0]   # last action reverts to initial mean
-        sigma[:-1] = sigma[1:].clone()
-        sigma[-1] = self.sigma_init     # last action reverts to initial std
+        # mu[:-1] = mu[1:].clone()  # shift mean sequence left
+        # mu[-1] = self.init_control[0]   # last action reverts to initial mean
+        # sigma[:-1] = sigma[1:].clone()
+        # sigma[-1] = self.sigma_init     # last action reverts to initial std
 
         return mu, costs, sigma
 
@@ -866,7 +868,11 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
                 tic = time.time()
                 mu, costs, sigma = self._select_information_action(frame_buffer=frame_buffer, mu=mu, sigma=sigma)
                 self.costs_rollout[epoch*self.num_rollout_steps + idx] = costs
-                act = mu[0]
+                act = mu[0].clone()   # a copy: the shift below writes into mu
+                mu[:-1] = mu[1:].clone()  # shift mean sequence left
+                mu[-1] = self.init_control[0]   # last action reverts to initial mean
+                sigma[:-1] = sigma[1:].clone()
+                sigma[-1] = self.sigma_init
                 toc = time.time()
                 if idx == 0 and epoch == self.epochs_warmup:
                     print(f"CEM planning will take ~{((toc - tic)*self.num_rollout_steps/60):.3f} minutes.")
@@ -1144,6 +1150,8 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
 
     GOAL_SUFFIXES = ('.npz', '.png', '.jpg', '.jpeg')
     PLANE_FIELDS = {'yz': [1, 2], 'xy': [0, 1]}   # EE [x, y, z] indices the arm moves in
+    GOAL_REACHED_UNITS = {'ee': 'm (in-plane EE distance)', 'kl': 'KL',
+                          'mu_ratio': 'x the latent-mean gap to the next goal'}
 
     def _load_goal(self, goal_path):
         """
@@ -1157,8 +1165,11 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         With a sequence the planner targets one goal at a time and moves to the
         next once the robot has been within ``goal_reached_threshold`` of it
         for ``goal_reached_steps`` frames in a row (see :meth:`_goal_progress`),
-        measured by ``goal_reached_by``: ``ee`` (in-plane EE distance, m) or
-        ``kl`` (KL from the current frame's posterior to the goal's).
+        measured by ``goal_reached_by``: ``ee`` (in-plane EE distance, m),
+        ``kl`` (KL from the current frame's posterior to the goal's), or
+        ``mu_ratio`` (``|mu - mu_goal| / |mu_next_goal - mu_goal|``, L2 over the
+        posterior means: reached once the robot has covered enough of the
+        latent gap to the next goal; threshold defaults to 0.5).
         """
         if not goal_path:
             raise ValueError(f"closed_loop.objective '{self.obj_fun}' needs closed_loop.goal_path")
@@ -1185,8 +1196,11 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         self.goal_reached_threshold = self.closed_cfg.get('goal_reached_threshold')
         self.goal_reached_steps = int(self.closed_cfg.get('goal_reached_steps', 2))
         if len(self.goal_sequence) > 1:
-            if self.goal_reached_by not in ('ee', 'kl'):
-                raise ValueError(f"closed_loop.goal_reached_by must be ee | kl, got '{self.goal_reached_by}'")
+            if self.goal_reached_by not in self.GOAL_REACHED_UNITS:
+                raise ValueError(f"closed_loop.goal_reached_by must be {' | '.join(self.GOAL_REACHED_UNITS)}, "
+                                 f"got '{self.goal_reached_by}'")
+            if self.goal_reached_threshold is None and self.goal_reached_by == 'mu_ratio':
+                self.goal_reached_threshold = 0.5
             if self.goal_reached_threshold is None:
                 raise ValueError('a goal sequence needs closed_loop.goal_reached_threshold '
                                  '(m for goal_reached_by: ee, KL for kl)')
@@ -1199,7 +1213,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                 self.goal_ee_fields = self.PLANE_FIELDS[plane]
             print(f"[goal] sequence of {len(self.goal_sequence)}: {' -> '.join(g['name'] for g in self.goal_sequence)}; "
                   f"next once within {self.goal_reached_threshold:g} "
-                  f"{'m (in-plane EE distance)' if self.goal_reached_by == 'ee' else 'KL'} "
+                  f"{self.GOAL_REACHED_UNITS[self.goal_reached_by]} "
                   f"for {self.goal_reached_steps} frames")
         self.goal_log = []   # per frame: (goal index, reached metric); filled by _goal_progress
         self._set_goal(0)
@@ -1210,13 +1224,14 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         With extra cameras (``vae.views``) the goal needs each one's ``image_<view>``
         (``src/make_goal.py``), stacked after the main image like a model frame.
         """
-        ee_pos, finger = None, None
+        ee_pos, finger, effort = None, None, np.nan
         extra_cfgs = view_data_cfgs(self.config)   # empty for a single camera
         extras = {}
         if goal_file.suffix == '.npz':
             with np.load(goal_file) as goal:
                 raw, ee_pos = goal['image'], goal['ee_pos'].astype(np.float32)
                 finger = float(goal['finger']) if 'finger' in goal.files else None
+                effort = float(goal['finger_effort']) if 'finger_effort' in goal.files else np.nan
                 missing = [v for v in extra_cfgs if f'image_{v}' not in goal.files]
                 if missing:
                     raise ValueError(f'goal {goal_file.name} has no {missing} image, but the model uses '
@@ -1244,9 +1259,12 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         if 3 in self.cond_fields and (finger is None or not np.isfinite(finger)):
             raise ValueError(f'goal {goal_file.name} has no finger reading, but vae.cond_fields uses the '
                             f'finger; re-make it with src/make_goal.py')
+        if 4 in self.cond_fields and not np.isfinite(effort):
+            raise ValueError(f'goal {goal_file.name} has no finger effort reading, but vae.cond_fields uses '
+                             f'the effort; re-make it with src/make_goal.py')
 
         print(f"[goal] loaded {goal_file.name}{pos}")
-        return {'name': goal_file.stem, 'image': g, 'ee_pos': ee_pos, 'finger': finger}
+        return {'name': goal_file.stem, 'image': g, 'ee_pos': ee_pos, 'finger': finger, 'effort': effort}
 
     def _set_goal(self, i):
         """Make goal ``i`` of the sequence the planner's target."""
@@ -1262,7 +1280,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
             # The goal's own measured position: (image, position) as captured together
             # self._goal_c = torch.as_tensor(self.goal_ee_pos[self.cond_fields], dtype=torch.float32,
             #                                device=self.device)[None]            # [1, cond]
-            self._goal_c = cond_state(self.cond_fields, goal['ee_pos'], finger).to(self.device)[None]
+            self._goal_c = cond_state(self.cond_fields, goal['ee_pos'], finger, goal['effort']).to(self.device)[None]
         self._encode_goal(self._goal_c)
 
     def reset_goal_sequence(self):
@@ -1278,7 +1296,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         ``goal_reached_steps`` frames. ``frame`` ``[3, h, w]`` is the processed
         frame just captured, ``obs`` the EE position where it was taken, ``cond``
         its CVAE condition ``[cond]`` (``cond_state``; needed by a conditional
-        model with ``goal_reached_by: kl``). Logs
+        model with ``goal_reached_by: kl | mu_ratio``). Logs
         ``(goal index, metric)`` to ``goal_log`` (metric NaN for a single goal
         or a failed EE read).
         """
@@ -1298,8 +1316,16 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                     c = torch.as_tensor(cond, dtype=torch.float32, device=self.device)[None, None]
                 with torch.no_grad():
                     mu, log_var, _ = self.model.encode_posterior(frame[None, None].to(self.device), cond=c)
-                    metric = self._kl_diag_gaussian(mu[:, -1].float(), log_var[:, -1].float(),
-                                                    self.mu_goal.float(), self.log_var_goal.float()).item()
+                    mu, log_var = mu[:, -1].float(), log_var[:, -1].float()
+                    if self.goal_reached_by == 'kl':
+                        metric = self._kl_diag_gaussian(mu, log_var, self.mu_goal.float(),
+                                                        self.log_var_goal.float()).item()
+                    else:   # mu_ratio: |mu - mu_goal| / |mu_next - mu_goal|
+                        # The last goal has no next one: scale by the gap from the previous goal
+                        other = self.goal_idx + 1 if self.goal_idx + 1 < n else self.goal_idx - 1
+                        mu_goal = self.mu_goal.float()
+                        gap = torch.linalg.norm(self._goal_mu(other) - mu_goal)
+                        metric = (torch.linalg.norm(mu - mu_goal) / gap.clamp_min(1e-12)).item()
         self.goal_log.append((self.goal_idx, metric))
         if n == 1 or not metric <= self.goal_reached_threshold:   # NaN never counts
             self._goal_hits = 0
@@ -1314,6 +1340,18 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
             self._set_goal(self.goal_idx + 1)
         elif self._goal_hits == self.goal_reached_steps:
             print(f"[goal] reached the last goal {n}/{n} '{name}' ({metric:.3g}); holding it")
+
+    def _goal_mu(self, i):
+        """Posterior mean ``[1, Z]`` of goal ``i`` of the sequence, with its own condition."""
+        goal = self.goal_sequence[i]
+        x = goal['image'][None, None].to(self.device)
+        c = None
+        if self.model.cond_size:
+            finger = np.nan if goal['finger'] is None else goal['finger']
+            c = cond_state(self.cond_fields, goal['ee_pos'], finger, goal['effort']).to(self.device)[None, None]
+        with torch.no_grad():
+            mu, _, _ = self.model.encode_posterior(x, cond=c)
+        return mu[:, -1].float()
 
     def _encode_goal(self, c_t):
         """Goal posterior ``(mu_goal, log_var_goal)`` ``[1, Z]``, with condition ``c_t`` ``[1, cond]``."""
@@ -1463,6 +1501,11 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                 mu, cost, sigma = self._select_information_action(plan_frames, mu=mu, sigma=sigma,
                                                                   cond_buffer=plan_conds)
                 act = mu[0].clone()
+                # Shift the plan for the next step's warm start
+                mu[:-1] = mu[1:].clone()
+                mu[-1] = self.init_control[0]   # last action reverts to initial mean
+                sigma[:-1] = sigma[1:].clone()
+                sigma[-1] = self.sigma_init     # last action reverts to initial std
                 cem_times.append(time.time() - tic)
 
             # Wait out the rest of the control period (start to start, so render/step
@@ -1532,7 +1575,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
             if self.cond_fields:
                 # obs: EE position read as this action starts, i.e. where img was taken
                 # cond_buffer.append(torch.as_tensor(np.asarray(obs)[self.cond_fields], dtype=torch.float32))
-                cond_buffer.append(cond_state(self.cond_fields, obs, info['finger']))
+                cond_buffer.append(cond_state(self.cond_fields, obs, info['finger'], info['finger_effort']))
             # self._goal_progress(frame_buffer[-1], obs)   # goal sequence: move on once this goal is reached
             self._goal_progress(frame_buffer[-1], obs, cond_buffer[-1] if self.cond_fields else None)
 
@@ -1803,10 +1846,12 @@ class HardwareOfflineTrainer(ClosedLoopHardwareTrainer):
             actions = self.log['action'][start:end, :self.model.control_size].float()
             # ee = self.log['ee_pos'][start:end][:, self.cond_fields].float() if self.cond_fields else None
             ee = (cond_state(self.cond_fields, self.log['ee_pos'][start:end].numpy(),
-                               self.log['finger'][start:end].numpy()) if self.cond_fields else None)
+                               self.log['finger'][start:end].numpy(),
+                               self.log['finger_effort'][start:end].numpy() if 'finger_effort' in self.log
+                               else np.nan) if self.cond_fields else None)
             for s in range(end - start - (P + F) + 1):
                 cond = ee[s:s + P] if ee is not None else None
-                if cond is not None and not (cond != 0).any(dim=-1).all():
+                if cond is not None and not ((cond != 0).any(dim=-1) & torch.isfinite(cond).all(dim=-1)).all():
                     continue
                 if not valid[s:s + P + F].all():
                     continue
