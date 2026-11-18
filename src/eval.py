@@ -5,6 +5,7 @@ visualization/video rendering.
 Authors: Jared Berry, Ayush Gaggar
 """
 import time
+from contextlib import nullcontext
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -710,6 +711,13 @@ class Evaluator():
     # Training-time visualization: predicted vs. true image across horizon.
     # ------------------------------------------------------------------
     def visualize_planner(self, trainer, run_path, max_steps=25, closed_loop=True, env_reset_seed=None):
+        """:meth:`_visualize_planner`, toward ``closed_loop.eval_goal_path`` with
+        ``closed_loop.eval_objective`` when set (``trainer.eval_goals``)."""
+        eval_goals = getattr(trainer, 'eval_goals', None)
+        with eval_goals() if eval_goals is not None else nullcontext():
+            return self._visualize_planner(trainer, run_path, max_steps, closed_loop, env_reset_seed)
+
+    def _visualize_planner(self, trainer, run_path, max_steps=25, closed_loop=True, env_reset_seed=None):
         """Render a pred-vs-true panel video for the current planner rollout.
 
         Args:

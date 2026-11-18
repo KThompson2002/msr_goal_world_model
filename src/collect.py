@@ -27,13 +27,18 @@ Sources (where the actions come from):
 - ``random`` -- uniform random actions.
 
 Every episode homes the arm first, then (unless ``--auto``) waits at a prompt
-so the scene can be rearranged, and afterwards asks whether to keep it. The
+so the scene can be rearranged, and afterwards asks whether to keep it.
+Pressing Enter in the collect terminal while recording ends the episode early
+(``--steps`` / the scan plan length is then only the upper limit). The
 loop is paced at ``hardware.control_period``, exactly like the trainer, so an
 action means the same thing in collection and on deployment.
 
 Author: Kyle Thompson
 """
 import argparse
+import select
+import sys
+import termios
 import time
 from pathlib import Path
 
@@ -84,11 +89,30 @@ def recording_meta(env, hw_cfg, period, frame):
     }
 
 
+def flush_stdin():
+    """Drop typed-ahead input, so an Enter pressed earlier doesn't end the next episode."""
+    if sys.stdin.isatty():
+        termios.tcflush(sys.stdin, termios.TCIFLUSH)
+
+
+def enter_pressed():
+    """True (and the line consumed) if Enter was pressed in this terminal; never blocks."""
+    if not sys.stdin.isatty():
+        return False
+    ready, _, _ = select.select([sys.stdin], [], [], 0.0)
+    if ready:
+        sys.stdin.readline()
+        return True
+    return False
+
+
 def run_episode(env, rec, num_steps, period, policy=None, desc=''):
     """
     Record one paced episode into ``rec``. ``policy(step) -> action``, or None
-    for teleop. Frame k is captured right before action k is sent. Returns
-    True if the episode was cut short by a camera failure.
+    for teleop. Frame k is captured right before action k is sent. Pressing
+    Enter in this terminal ends the episode early (``num_steps`` is then just
+    the upper limit); it is kept as a normal, complete episode. Returns True if
+    the episode was cut short by a camera failure.
     """
     teleop = policy is None
     action_dim = env.action_space.low.shape[0]
@@ -98,10 +122,16 @@ def run_episode(env, rec, num_steps, period, policy=None, desc=''):
         while not env.wait_for_teleop(10.0):
             print('Waiting for teleop input...')
         env.take_applied()   # start the action average at the first frame
+    if sys.stdin.isatty():
+        print('Press Enter here to end the episode early.')
+    flush_stdin()
     truncated = False
     tick = None
     try:
         for step in tqdm(range(num_steps), desc=desc):
+            if step > 0 and enter_pressed():
+                print(f'\nEnded by hand after {step} frames.')
+                break
             # Steps are period apart start to start, so render/step time doesn't add to them
             if tick is not None:
                 time.sleep(max(0.0, tick + period - time.time()))

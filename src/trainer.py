@@ -22,6 +22,7 @@ Authors: Jared Berry
 import os
 import random
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import gymnasium as gym
@@ -1030,6 +1031,23 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         if (self.obj_fun in ('goal', 'goal_mse') or self.obj_fun in self.MIXED_OBJECTIVES
                 or (self.eval_teleop and self.closed_cfg.get('goal_path'))):
             self._load_goal(self.closed_cfg.get('goal_path'))
+        # closed_loop.eval_goal_path: the eval rollouts plan toward this goal / goal sequence
+        # with closed_loop.eval_objective (default goal), whatever training uses (see eval_goals)
+        self.eval_goal_path = self.closed_cfg.get('eval_goal_path')
+        self.eval_objective = self.closed_cfg.get('eval_objective', 'goal')
+        if self.eval_goal_path:
+            goal_objectives = ('goal', 'goal_mse', *self.MIXED_OBJECTIVES)
+            if self.eval_objective not in goal_objectives:
+                raise ValueError(f"closed_loop.eval_objective must be {' | '.join(goal_objectives)}, "
+                                 f"got '{self.eval_objective}'")
+            if self.eval_objective in self.MIXED_OBJECTIVES and self.goal_weight is None:
+                w = self.closed_cfg.get('goal_weight')
+                if w is None or not 0.0 <= float(w) <= 1.0:
+                    raise ValueError(f"closed_loop.eval_objective '{self.eval_objective}' needs "
+                                     f"closed_loop.goal_weight in [0, 1], got {w!r}")
+                self.goal_weight = float(w)   # only read by the mixed objectives
+            with self.eval_goals():   # load them once now: a bad path fails here, not after training
+                pass
 
         # Pre-populate replay buffer with hardware dataset
         # Buffers for saving dataset from pre-populate
@@ -1292,6 +1310,37 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
             self._set_goal(0)
             self.goal_log = []
             self.goal_events = []
+
+    # Everything _load_goal / _set_goal set, swapped out for an eval_goal_path eval
+    GOAL_STATE = ('obj_fun', 'goal_sequence', 'goal_reached_by', 'goal_reached_threshold',
+                  'goal_reached_steps', 'goal_ee_fields', 'goal_log', 'goal_events', 'goal_idx',
+                  '_goal_hits', 'goal_image', 'goal_ee_pos', '_goal_x', '_goal_c',
+                  'mu_goal', 'log_var_goal', 'goal_recon')
+
+    @contextmanager
+    def eval_goals(self):
+        """
+        Inside: the trainer plans toward ``closed_loop.eval_goal_path`` (one goal
+        or a goal sequence, as ``goal_path``) with ``closed_loop.eval_objective``;
+        on exit the training objective and goals come back. A no-op without
+        ``eval_goal_path``. The evaluator runs every eval rollout inside it.
+        """
+        if not getattr(self, 'eval_goal_path', None):
+            yield
+            return
+        missing = object()
+        saved = {k: getattr(self, k, missing) for k in self.GOAL_STATE}
+        try:
+            self.obj_fun = self.eval_objective   # first: _set_goal encodes for the objective
+            self._load_goal(self.eval_goal_path)
+            yield
+        finally:
+            for k, v in saved.items():
+                if v is missing:
+                    if hasattr(self, k):
+                        delattr(self, k)
+                else:
+                    setattr(self, k, v)
 
     def _goal_progress(self, frame, obs, cond=None):
         """
