@@ -1,0 +1,125 @@
+# CVAE world model on the cbf_filter's 1D y line (arm reach only), with the
+# gripper. Same model as hardware_cvae_yz_13; what changes:
+#   - hardware.plane: y      -> action [dy, gripper] (trans.control_size: 2);
+#                               x and z are held at the latched line by cbf_filter
+#   - vae.cond_fields: [1, 3, 4] -> condition on EE y, finger position, gripper effort
+#
+# Robot side: ros2 launch stretch_ee_vel_control cbf_filter.launch.py \
+#   plane:=y reference_frame:=base_link use_base:=false gripper_mode:=velocity
+#
+# Training data must be recorded on the line (yz libraries have plane: yz and
+# 3D actions, so the dataset refuses to mix them in):
+#   python -m src.collect --config configs_final/hardware_cvae_y_0 --library stretch_y_4hz_v1 --source scan|teleop|random
+# On a line the scan has no tilt: each set is full-speed +y/-y sweeps, sets
+# differ only in their gripper state (use scan.gripper: alternate_sets).
+#
+# Evaluate on the robot afterwards with the same vae:/trans: blocks and:
+#   train.load_path: runs/hardware/hardware_cvae_<seed>
+#   train.eval_only: True
+# Config
+seed: 0
+# Encoder/Decoder
+vae:
+  enc_latent_size: 256
+  enc_kernel_size: 3
+  dec_kernel_size: 4
+  stride: 2
+  pad: 1
+  conditional: True                 # CVAE on the measured state
+  cond_fields: [1, 3, 4]            # indices into [x, y, z, finger, effort]: y, finger (rad), effort (0..1, 1 = squeezing)
+  cond_normalize: False             # False: raw values | True: map [cond_low, cond_high] to [-1, 1]
+  cond_low: [-0.9, 0.0, 0.0]        # y (CBF line bounds), finger (closed), effort; only read with cond_normalize
+  cond_high: [-0.4, 0.42, 1.0]      # finger ~0.41 rad fully open in stretch_yz_3hz_v9
+# Loss hyperparams
+loss:
+  loss_type: rssm
+  image_loss: mse                   # Image reconstruction loss type: mse | nll
+  recon_mult: !!float 1e3           # MSE Reconstruction loss multiplier
+  beta: !!float 7e-5                # Standard Gaussian KL multiplier
+  lambda: !!float 1e-3              # Transition KL multiplier
+  kld_anneal_mode: linear           # Beta annealing mode: const | linear
+# Transition model hyperparams
+trans:
+  stochastic_size: 32               # Stochastic state model latent dim
+  deterministic_size: 256           # Deterministic state model latent dim
+  past_length: 3                    # Length of image history passed into encoder
+  pred_length: 4                    # Length of image prediction horizon
+  alpha: !!float 8e-5               # Learning rate
+  weight_decay: !!float 1e-4        # Adam optimizer weight decay
+  control_size: 2                   # [dy, gripper]; 1 drops the gripper field from the library actions
+# Training data: episode libraries recorded with plane: y (src/dataset.py SequenceDataset)
+data:
+  libraries:
+    - name: stretch_y_4hz_v1        # data/hardware/stretch_y_4hz_v1/ (record it first, see top)
+      # sources: [teleop]            # optional: only these sources (teleop | scan | random)
+      # episodes: [0, 1, 2]          # optional: only these manifest positions
+  image_size: 64                    # keep = hardware.image_size
+  crop: null                        # keep null (the control loop sees plain render() frames)
+  interpolation: linear             # linear matches env.render()
+  frame_skip: 1                     # model step = recorded step * frame_skip; must match hardware.control_period
+  test_fraction: 0.0
+# Training settings
+train:
+  dataset: hardware_stretch_y_4hz_v1   # Run name only with a data: block (leading 'hardware' token is the env name)
+  batch_size: 128
+  num_epochs: 100
+  device: cuda:0             # cpu | cuda:0 | cuda:1 | cuda:2
+  render: False
+  save: True
+  eval: True                 # Builds the evaluator; the robot eval itself is a separate eval_only run
+  plot_freq: 10000
+  train_ratio: 0.9           # Only used without a data: block
+  # load_path: runs/hardware/hardware_cvae_0
+  eval_only: False
+closed_loop:
+  closed_loop: True
+  policy: hardware  # hardware trainer's gradient step on recorded data; no robot
+  objective: pixel
+  hardware: True
+  epochs_warmup: 0
+  num_batches: 100           # gradient steps per epoch (batch_size windows each)
+  plan_horizon: 12
+  num_rollout_steps: 100
+  buffer_capacity: 2000
+  samples: 100
+  elite_frac: 0.1
+  iters: 4
+  init_control: random
+  sigma_init: 0.05
+  sigma_min: 0.01
+  alpha: 0.2
+  teleop_epochs: 0
+  teleop_cycle: 10
+  teleop_at_start: False
+# Scan (src.collect --source scan): on the line each set is alternating +y/-y sweeps
+scan:
+  speed: 0.05                # = max_speed: a line sweep puts all of it on y
+  steps_per_sweep: 40        # 40 x 0.25 s x 0.05 m/s = 0.5 m, the CBF y range
+  sweeps_per_set: 4
+  num_sets: 6
+  sweep_first_sign: -1.0     # home is at y_max: reach out (-y) first
+  gripper: alternate_sets    # open | closed | alternate_sets
+  pause_sec: 10.0
+
+hardware:
+  robot: stretch            # stretch | wx200 | remote (trainer on the GPU server; src/env_server.py on the laptop)
+  plane: y                   # 1D line; must match cbf_filter.launch.py plane:=y
+  control_period: 0.25        # s per action (4 Hz) for trainer and scan; must exceed CEM planning time
+  max_hold: 0.5              # s; safety stop if no new action arrives within this time
+  max_speed: 0.05            # m/s action clip; ee_velocity saturates near 0.1
+  publish_hz: 20.0           # command republish rate (watchdog is 0.25 s)
+  camera: /dev/video2
+  image_size: 64
+  log_states: True           # save each captured frame + EE [x,y,z]
+  gripper: True              # adds the gripper action component (needs trans.control_size: 2 on a line)
+  gripper_dwell: 1.0
+  gripper_settle: 1.0
+  gripper_deadband: 0.0
+  gripper_mode: velocity     # must match cbf_filter gripper_mode:=
+  extra_cameras:
+    wrist: /gripper_camera/color/image_rect_raw/compressed
+  # teleop_topic: /teleop/vel_command
+  # teleop_hold: 0.25
+  # Remote only: env server address as seen by the trainer (SSH tunnel end).
+  host: 127.0.0.1
+  port: 6000

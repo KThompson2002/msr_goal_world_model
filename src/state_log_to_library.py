@@ -41,6 +41,7 @@ def recording_from_config(config, log):
     hw = config.get('hardware') or {}
     action_dim = int(log['action'].shape[1])
     plane = hw.get('plane', 'yz')
+    gripper = action_dim > len(PLANE_FIELDS[plane])
     return {
         'robot': 'stretch',
         'plane': plane,
@@ -48,8 +49,8 @@ def recording_from_config(config, log):
         # the env's action_space is float32; match what a live recording stores
         'max_speed': float(np.float32(hw.get('max_speed', 0.05))),
         'action_dim': action_dim,
-        'action_fields': list(PLANE_FIELDS[plane]) + (['gripper'] if action_dim == 3 else []),
-        'gripper_mode': hw.get('gripper_mode', 'latch') if action_dim == 3 else 'latch',
+        'action_fields': list(PLANE_FIELDS[plane]) + (['gripper'] if gripper else []),
+        'gripper_mode': hw.get('gripper_mode', 'latch') if gripper else 'latch',
         'camera': hw.get('camera'),
         'resolution': [int(log['images'].shape[1]), int(log['images'].shape[2])],
         **({'extra_cameras': dict(hw['extra_cameras'])} if hw.get('extra_cameras') else {}),

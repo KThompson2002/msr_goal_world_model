@@ -4,8 +4,9 @@ Hardware environments for closed-loop training on real robots.
 - :class:`StretchHardwareEnv` -- Hello Robot Stretch driven through the
   ``stretch_ee_vel_control`` package (see ``INTEGRATION.md``). Actions are
   end-effector velocities in the cbf_filter's motion plane (``[dy, dz]`` in
-  ``base_link`` for ``plane='yz'``; arm reach is -y, up is +z), plus a gripper
-  component ``g`` when ``gripper=True``.
+  ``base_link`` for ``plane='yz'``; arm reach is -y, up is +z), or along its
+  1D line (``[dy]`` for ``plane='y'``, ``[dz]`` for ``plane='z'``), plus a
+  gripper component ``g`` (always last) when ``gripper=True``.
 - Built through :func:`src.remote_env.make_hardware_env`, and served to a
   remote trainer by ``src/env_server.py``.
 
@@ -158,8 +159,9 @@ class StretchHardwareEnv(Node):
     (``action_space``, ``step``, ``render``, ``reset``, ``shutdown``).
 
     Args:
-        plane: cbf_filter motion plane, ``'yz'`` or ``'xy'``. Must match the
-            ``plane:=`` the cbf_filter was launched with.
+        plane: cbf_filter motion plane, ``'yz'`` or ``'xy'``, or 1D line
+            ``'y'`` or ``'z'``. Must match the ``plane:=`` the cbf_filter was
+            launched with.
         max_hold: Safety limit in seconds: a command not replaced by a new
             ``step`` within this time is zeroed.
         max_speed: Per-axis action clip in m/s. Keep <= 0.1; ee_velocity
@@ -193,7 +195,7 @@ class StretchHardwareEnv(Node):
             arrival age + transport latency). Looser than the main camera's
             0.1 s: a frame from the robot has a WiFi hop and the D405 runs at 15 fps.
     """
-    AXES = {'yz': ('y', 'z'), 'xy': ('x', 'y')}
+    AXES = {'yz': ('y', 'z'), 'xy': ('x', 'y'), 'y': ('y',), 'z': ('z',)}
     MODES = ('policy', 'teleop')
     GRIPPER_MODES = ('latch', 'velocity')
     # Velocity-mode reset: the gripper counts as open once the finger reading
@@ -208,9 +210,10 @@ class StretchHardwareEnv(Node):
                  extra_cameras=None, extra_max_age=0.25, gripper_open_timeout=5.0):
         super().__init__('stretch_hardware_env')
         if plane not in self.AXES:
-            raise ValueError(f"plane must be 'yz' or 'xy', got '{plane}'")
+            raise ValueError(f"plane must be one of {list(self.AXES)}, got '{plane}'")
         self.plane = plane
         self.axes = self.AXES[plane]
+        self.n_axes = len(self.axes)   # arm velocity components; the gripper (if any) is a[n_axes]
         self.max_hold = float(max_hold)
         self.max_speed = float(max_speed)
         self.image_size = int(image_size)
@@ -227,7 +230,7 @@ class StretchHardwareEnv(Node):
         self.grip_threshold = float(gripper_deadband) * self.max_speed   # |g| at or below keeps the target
         self.teleop_hold = float(teleop_hold)
         self.extra_max_age = float(extra_max_age)
-        self.action_dim = 3 if self.gripper else 2
+        self.action_dim = self.n_axes + (1 if self.gripper else 0)
 
         # Action space: in-plane EE velocity in base_link (+ gripper)
         self.action_space = type('', (), {})()
@@ -241,7 +244,7 @@ class StretchHardwareEnv(Node):
         # Current command, republished by the timer. The lock also serializes
         # publishing so a stale command can't be sent after step() changes it.
         self._lock = threading.Lock()
-        self._cmd = np.zeros(2, dtype=np.float32)
+        self._cmd = np.zeros(self.n_axes, dtype=np.float32)
         self._cmd_time = time.monotonic()   # when the current command was set
         self._publishing = True
         self._mode = 'policy'
@@ -254,8 +257,8 @@ class StretchHardwareEnv(Node):
         self._teleop_started = threading.Event()
         # Time integral of the published velocity (and velocity-mode gripper
         # direction, scaled to max_speed), for take_applied()
-        self._pub_vel = np.zeros(3 if self.grip_velocity else 2, dtype=np.float32)
-        self._acc = np.zeros(3 if self.grip_velocity else 2, dtype=np.float64)
+        self._pub_vel = np.zeros(self.n_axes + (1 if self.grip_velocity else 0), dtype=np.float32)
+        self._acc = np.zeros(self.n_axes + (1 if self.grip_velocity else 0), dtype=np.float64)
         self._acc_dt = 0.0
         self._acc_last = time.monotonic()
 
@@ -367,13 +370,13 @@ class StretchHardwareEnv(Node):
                 return
             hold = self.teleop_hold if self._mode == 'teleop' else self.max_hold
             if (np.any(self._cmd != 0.0) or self._grip_cmd != 0.0) and now - self._cmd_time > hold:
-                self._cmd = np.zeros(2, dtype=np.float32)
+                self._cmd = np.zeros(self.n_axes, dtype=np.float32)
                 self._set_grip_dir(0)
                 if self._mode == 'policy':
                     self.get_logger().warning(f'No new action within max_hold={self.max_hold}s; stopping')
             msg = RelativeMove()
-            setattr(msg, 'd' + self.axes[0], float(self._cmd[0]))
-            setattr(msg, 'd' + self.axes[1], float(self._cmd[1]))
+            for axis, v in zip(self.axes, self._cmd):
+                setattr(msg, 'd' + axis, float(v))
             msg.gripper = self._grip_msg_value()
             self.cmd_pub.publish(msg)
             self._pub_vel = self._applied_velocity()
@@ -437,7 +440,7 @@ class StretchHardwareEnv(Node):
         with self._lock:
             if self._mode != 'teleop':
                 return
-            vel = np.clip([getattr(msg, 'd' + self.axes[0]), getattr(msg, 'd' + self.axes[1])],
+            vel = np.clip([getattr(msg, 'd' + axis) for axis in self.axes],
                           -self.max_speed, self.max_speed)
             if self.grip_velocity:
                 # Each message is a direction; HOLD (e.g. an arm key) stops the gripper
@@ -497,13 +500,14 @@ class StretchHardwareEnv(Node):
         """
         if action is not None and self._mode == 'policy':
             a = np.clip(action, self.action_space.low, self.action_space.high).astype(np.float32)
+            n = self.n_axes
             if self.grip_velocity:
                 with self._lock:   # inside the deadband stops the gripper; g is recorded as commanded
-                    self._set_grip_dir(np.sign(a[2]) if abs(a[2]) > self.grip_threshold else 0, g=a[2])
-            elif self.gripper and abs(a[2]) > self.grip_threshold:
+                    self._set_grip_dir(np.sign(a[n]) if abs(a[n]) > self.grip_threshold else 0, g=a[n])
+            elif self.gripper and abs(a[n]) > self.grip_threshold:
                 with self._lock:
-                    self._request_gripper(GRIPPER_OPEN if a[2] > 0 else GRIPPER_CLOSED)
-            self._set_cmd(a[:2])
+                    self._request_gripper(GRIPPER_OPEN if a[n] > 0 else GRIPPER_CLOSED)
+            self._set_cmd(a[:n])
         return self._get_observation(), 0.0, False, False, self._info()
 
     def set_mode(self, mode):
@@ -514,7 +518,7 @@ class StretchHardwareEnv(Node):
             self._mode = mode
             self._teleop_started.clear()
             self._set_grip_dir(0)
-        self._set_cmd(np.zeros(2))
+        self._set_cmd(np.zeros(self.n_axes))
         if mode == 'teleop':
             self.get_logger().info('*** TELEOP: drive with the keyboard teleop '
                                    '(the rollout starts at the first key press) ***')
@@ -570,7 +574,7 @@ class StretchHardwareEnv(Node):
     def reset(self):
         """Stop, home via the blocking ``/cbf_filter/home`` service, then open the gripper."""
         with self._lock:
-            self._cmd = np.zeros(2, dtype=np.float32)
+            self._cmd = np.zeros(self.n_axes, dtype=np.float32)
             self._set_grip_dir(0)
             self._publishing = False   # no stale commands once homing ends
         try:
@@ -585,7 +589,7 @@ class StretchHardwareEnv(Node):
         elif self.gripper:
             with self._lock:
                 reopened = self._request_gripper(GRIPPER_OPEN, force=True)
-            self._set_cmd(np.zeros(2))
+            self._set_cmd(np.zeros(self.n_axes))
             if reopened:
                 time.sleep(self.gripper_settle)
             with self._lock:
@@ -606,7 +610,7 @@ class StretchHardwareEnv(Node):
             # Re-set the command each tick so max_hold doesn't zero it
             with self._lock:
                 self._set_grip_dir(+1)
-            self._set_cmd(np.zeros(2))
+            self._set_cmd(np.zeros(self.n_axes))
             time.sleep(0.05)
             now, finger = time.monotonic(), self._finger
             if np.isfinite(finger) and finger > best + self.GRIP_STALL_EPS:
@@ -616,7 +620,7 @@ class StretchHardwareEnv(Node):
                 break
         with self._lock:
             self._set_grip_dir(0)   # ee_velocity then holds the measured (open) position
-        self._set_cmd(np.zeros(2))
+        self._set_cmd(np.zeros(self.n_axes))
         if not stalled:
             why = ('no finger reading on /joint_states' if not np.isfinite(best)
                    else f'finger still moving at {best:.3f} rad')
@@ -693,7 +697,7 @@ class StretchHardwareEnv(Node):
         self.get_logger().info("Shutting down")
         with self._lock:
             self._mode = 'policy'
-        self._set_cmd(np.zeros(2))
+        self._set_cmd(np.zeros(self.n_axes))
         self._executor.shutdown()
         self._capturing = False
         self._capture_thread.join(timeout=1.0)

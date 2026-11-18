@@ -977,7 +977,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
             raise ValueError(f'trans.control_size is {self.model.control_size} but the hardware env '
                              f'has {self.action_dim}D actions (hardware.gripper adds one)')
         # The gripper action must mean what the config (and so the data check) says
-        if self.action_dim == 3:
+        if self.action_dim > getattr(self.env, 'n_axes', 2):
             env_mode = getattr(self.env, 'gripper_mode', 'latch')
             cfg_mode = (hw_cfg or {}).get('gripper_mode', 'latch')
             if env_mode != cfg_mode:
@@ -1150,7 +1150,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                                     for v in extra], dim=0)
 
     GOAL_SUFFIXES = ('.npz', '.png', '.jpg', '.jpeg')
-    PLANE_FIELDS = {'yz': [1, 2], 'xy': [0, 1]}   # EE [x, y, z] indices the arm moves in
+    PLANE_FIELDS = {'yz': [1, 2], 'xy': [0, 1], 'y': [1], 'z': [2]}   # EE [x, y, z] indices the arm moves in
     GOAL_REACHED_UNITS = {'ee': 'm (in-plane EE distance)', 'kl': 'KL',
                           'mu_ratio': "x the current frame's latent-mean distance to the next goal"}
 

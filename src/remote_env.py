@@ -142,6 +142,7 @@ class RemoteHardwareEnv:
         spec = self._call('spec', timeout=10.0)
         self.max_hold = spec['max_hold']
         self.plane = spec['plane']
+        self.n_axes = len(self.plane)   # 'yz' / 'xy' -> 2, line 'y' / 'z' -> 1
         self.gripper = spec.get('gripper', False)
         self.gripper_mode = spec.get('gripper_mode', 'latch')    # older env servers are latch
         self.action_space = type('', (), {})()

@@ -54,7 +54,7 @@ PROJECT_ROOT = Path(__file__).parent.parent
 CONFIG_PATH = PROJECT_ROOT / "config"
 LIBRARY_PATH = PROJECT_ROOT / "data" / "hardware"
 SOURCES = ('teleop', 'scan', 'random')
-PLANE_FIELDS = {'yz': ['dy', 'dz'], 'xy': ['dx', 'dy']}
+PLANE_FIELDS = {'yz': ['dy', 'dz'], 'xy': ['dx', 'dy'], 'y': ['dy'], 'z': ['dz']}
 
 
 def load_config(config_name):
@@ -66,7 +66,8 @@ def load_config(config_name):
 def recording_meta(env, hw_cfg, period, frame):
     """What the library needs to know to interpret actions and frames later."""
     action_dim = int(env.action_space.low.shape[0])
-    fields = list(PLANE_FIELDS[env.plane]) + (['gripper'] if action_dim == 3 else [])
+    gripper = action_dim > len(PLANE_FIELDS[env.plane])
+    fields = list(PLANE_FIELDS[env.plane]) + (['gripper'] if gripper else [])
     return {
         'robot': 'stretch',   # the env server only serves the Stretch
         'plane': env.plane,
@@ -75,7 +76,7 @@ def recording_meta(env, hw_cfg, period, frame):
         'action_dim': action_dim,
         'action_fields': fields,
         # What the gripper component means; irrelevant (latch) without one
-        'gripper_mode': getattr(env, 'gripper_mode', 'latch') if action_dim == 3 else 'latch',
+        'gripper_mode': getattr(env, 'gripper_mode', 'latch') if gripper else 'latch',
         'camera': hw_cfg.get('camera'),
         'resolution': [int(frame.shape[0]), int(frame.shape[1])],
         # {name: ROS topic}; their frames are images_<name> etc. in each episode
@@ -208,15 +209,17 @@ def main():
             policy, num_steps = None, args.steps
             if args.source == 'scan':
                 set_idx = args.start_set + ep
-                plan = build_set_actions(set_idx, scan_cfg, action_dim, float(env.action_space.high[-1]))
+                n_axes = len(PLANE_FIELDS[env.plane])
+                plan = build_set_actions(set_idx, scan_cfg, action_dim, float(env.action_space.high[-1]),
+                                         n_axes=n_axes)
                 policy, num_steps = (lambda k, plan=plan: plan[k]), len(plan)
                 meta.update({'set': set_idx, 'theta_deg': float(set_theta_deg(set_idx, scan_cfg)),
                              'scan': {k: scan_cfg[k] for k in ('speed', 'steps_per_sweep',
                                                                'sweeps_per_set', 'gripper')}})
-                if action_dim == 3:
+                if action_dim > n_axes:
                     # Homing reopens the gripper: set this set's state first so no
                     # frame shows it mid-motion
-                    set_gripper_state(env, plan[0][2], action_dim, hw_cfg)
+                    set_gripper_state(env, plan[0][-1], action_dim, hw_cfg)
             elif args.source == 'random':
                 policy = lambda k: env.action_space.sample()  # noqa: E731
 
