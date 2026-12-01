@@ -1174,8 +1174,9 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
     PLANE_FIELDS = {'yz': [1, 2], 'xy': [0, 1], 'y': [1], 'z': [2]}   # EE [x, y, z] indices the arm moves in
     GOAL_REACHED_UNITS = {'ee': 'm (in-plane EE distance)', 'kl': 'KL',
                           'mu_ratio': "x the current frame's latent-mean distance to the next goal",
-                          'mu_progress': "x the latent-mean distance to the goal when it was set"}
-    LATENT_RATIO_MODES = ('mu_ratio', 'mu_progress')   # threshold defaults to 0.5
+                          'mu_progress': "x the latent-mean distance to the goal when it was set",
+                          'half_gap': "x the latent-mean gap from the previous goal"}
+    LATENT_RATIO_MODES = ('mu_ratio', 'mu_progress', 'half_gap')   # threshold defaults to 0.5
 
     def _load_goal(self, goal_path):
         """
@@ -1197,7 +1198,11 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         goal), or ``mu_progress`` (``|mu_goal - mu_t| / |mu_goal - mu_set|``,
         where ``mu_set`` is the frame's latent mean when this goal became the
         target: reached once that distance has shrunk to the threshold's
-        fraction of where it started). Both ratios default to 0.5.
+        fraction of where it started), or ``half_gap`` (``|mu_goal - mu_t| /
+        |mu_prev_goal - mu_goal|``, the subgoal rule of the claude branch's
+        goal_mpc: reached within the threshold's fraction of the gap between
+        consecutive goals; the first goal, which has no previous one, uses
+        ``mu_set`` as ``mu_progress`` does). All three ratios default to 0.5.
 
         A *collection* (a directory of goal sequences, e.g. ``teleop_goal_every``
         / ``collect --goal-every`` demos) needs ``closed_loop.goal_select: mu |
@@ -1246,9 +1251,9 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
             if self.goal_reached_threshold is None:
                 raise ValueError('a goal sequence needs closed_loop.goal_reached_threshold '
                                  '(m for goal_reached_by: ee, KL for kl)')
-            if self.goal_reached_by == 'mu_progress' and not 0.0 < float(self.goal_reached_threshold) < 1.0:
-                raise ValueError('goal_reached_by: mu_progress needs goal_reached_threshold in (0, 1) '
-                                 f'(the fraction of the starting latent distance left), got {self.goal_reached_threshold}')
+            if self.goal_reached_by in ('mu_progress', 'half_gap') and not 0.0 < float(self.goal_reached_threshold) < 1.0:
+                raise ValueError(f'goal_reached_by: {self.goal_reached_by} needs goal_reached_threshold in (0, 1) '
+                                 f'(a fraction of a latent distance), got {self.goal_reached_threshold}')
             self.goal_reached_threshold = float(self.goal_reached_threshold)
             if self.goal_reached_by == 'ee':
                 missing = [g['name'] for g in self.goal_sequence if g['ee_pos'] is None]
@@ -1423,7 +1428,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         finger = np.nan if goal['finger'] is None else goal['finger']
         self.goal_idx = i
         self._goal_hits = 0                                                     # consecutive frames within the threshold
-        self._goal_d0 = None                                                    # mu_progress: |mu_goal - mu| when set
+        self._goal_d0 = None                                                    # mu_progress / half_gap: ratio denominator
         self.goal_image = goal['image']                                         # for the eval video
         self.goal_ee_pos = goal['ee_pos']
         self._goal_x = goal['image'][None, None].to(self.device)                # [1, 1, 3, h, w]
@@ -1482,7 +1487,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         ``goal_reached_steps`` frames. ``frame`` ``[3, h, w]`` is the processed
         frame just captured, ``obs`` the EE position where it was taken, ``cond``
         its CVAE condition ``[cond]`` (``cond_state``; needed by a conditional
-        model with ``goal_reached_by: kl | mu_ratio | mu_progress``). Logs
+        model with ``goal_reached_by: kl | mu_ratio | mu_progress | half_gap``). Logs
         ``(goal index, metric)`` to ``goal_log`` (metric NaN for a single goal
         or a failed EE read). ``mu_progress`` takes a goal's starting distance
         from the first good frame it is the target for (the frame that
@@ -1515,6 +1520,15 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                         if self._goal_d0 is None:
                             self._goal_d0 = dist
                         # Set while already on it (e.g. two identical snapshots in a row): reached
+                        metric = 0.0 if self._goal_d0 < 1e-6 else dist / self._goal_d0
+                    elif self.goal_reached_by == 'half_gap':
+                        # |mu_goal - mu_t| / |mu_prev_goal - mu_goal|: within a fraction of the gap between
+                        # consecutive goals. The first goal has no previous one: use mu_set (as mu_progress)
+                        dist = torch.linalg.norm(self.mu_goal.float() - mu).item()
+                        if self._goal_d0 is None:
+                            self._goal_d0 = (torch.linalg.norm(self._goal_mu(self.goal_idx - 1) - self.mu_goal.float()).item()
+                                             if self.goal_idx > 0 else dist)
+                        # Two identical goals in a row (zero gap): reached
                         metric = 0.0 if self._goal_d0 < 1e-6 else dist / self._goal_d0
                     else:   # mu_ratio: |mu_goal - mu_t| / |mu_next - mu_t|
                         # The last goal has no next one: compare against the previous goal

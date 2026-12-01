@@ -372,6 +372,7 @@ class Evaluator():
         true_extra_frames = []   # extra cameras: model-size frames [3 * n_extra, h, w] (empty for one)
         plan_obj_vals, cem_costs, env_rew = [], [], []
         obj_terms = []  # mixed objectives: raw goal / exploration terms per step (teleop: measured KLs)
+        goal_mu = []    # latent goal_reached_by: (|mu_goal - mu_k|, distance that counts as reached) per frame
         mixed = trainer.obj_fun in trainer.MIXED_OBJECTIVES
         last_send = None
         tick = None    # start of the current control period
@@ -506,7 +507,10 @@ class Evaluator():
                     true_extra_frames.append(frame[3:].cpu())
                 recon_frames.append(x_recon.detach().cpu())
                 pred_sequences.append(x_recon_next)
+                goal_dist = self._goal_mu_distance(trainer, frame_buffer[-1], cond_buffer[-1] if fields else None)
                 trainer._goal_progress(frame_buffer[-1], obs, cond_buffer[-1] if fields else None)   # did frame k reach its goal?
+                if goal_dist is not None:
+                    goal_mu.append((goal_dist, self._goal_reach_distance(trainer, goal_dist)))
         except KeyboardInterrupt:
             if not teleop:
                 raise
@@ -538,10 +542,41 @@ class Evaluator():
             'goal_idx': goal_idx,
             'goal_log': list(trainer.goal_log),
             'goal_events': list(getattr(trainer, 'goal_events', [])),   # (frame, goal index) per goal reached
+            'goal_mu': goal_mu,
             'closed_loop_policy': 'teleop' if teleop else 'hardware',
             'teleop': teleop,
             'pred_len': pred_len,
         }
+
+    @staticmethod
+    def _latent_goal_threshold(trainer):
+        """True when goals are reached by a latent-mean ratio (``goal_reached_by: mu_ratio | mu_progress | half_gap``)."""
+        return (getattr(trainer, 'goal_image', None) is not None
+                and getattr(trainer, 'goal_reached_by', None) in getattr(trainer, 'LATENT_RATIO_MODES', ()))
+
+    def _goal_mu_distance(self, trainer, frame, cond):
+        """``|mu_goal - mu_k|`` for frame ``frame`` ``[3 * n_views, h, w]`` (encoded as
+        ``_goal_progress`` does), to the goal targeted at it; None unless the goal
+        threshold is latent. Call before ``_goal_progress`` moves on to the next goal."""
+        if not self._latent_goal_threshold(trainer):
+            return None
+        c = None if cond is None else torch.as_tensor(cond, dtype=torch.float32, device=trainer.device)[None, None]
+        with torch.no_grad():
+            mu, _, _ = trainer.model.encode_posterior(frame[None, None].to(trainer.device), cond=c)
+        return torch.linalg.norm(trainer.mu_goal.float() - mu[:, -1].float()).item()
+
+    @staticmethod
+    def _goal_reach_distance(trainer, dist):
+        """The ``|mu_goal - mu_k|`` at which this frame would have counted as reaching
+        its goal: ``threshold x`` the ratio's denominator (the starting distance for
+        ``mu_progress``, the gap from the previous goal for ``half_gap``, the
+        distance to the next goal for ``mu_ratio``), recovered
+        from the metric ``_goal_progress`` just logged. NaN for a single goal."""
+        thr = getattr(trainer, 'goal_reached_threshold', None)
+        metric = trainer.goal_log[-1][1] if trainer.goal_log else float('nan')
+        if thr is None or not np.isfinite(metric) or metric <= 0:
+            return float('nan')
+        return float(thr) * dist / metric
 
     @staticmethod
     def _goal_markers(ax, goal_events, n_goals):
@@ -564,17 +599,26 @@ class Evaluator():
         over the CEM samples, 25-75% band, and the goal-reached markers."""
         obj_plots = []
         obj_gs = spec.subgridspec(1, len(series), wspace=0.3)
-        for k, (label, med, q25, q75) in enumerate(series):
+        for k, (label, med, q25, q75, *rest) in enumerate(series):
+            extra = rest[0] if rest else {}
+            ref = extra.get('ref')
             obj_ax = fig.add_subplot(obj_gs[0, k])
             obj_ax.set_xlim(0, max(len(med) - 1, 1))
             lo, hi = float(np.nanmin(q25)), float(np.nanmax(q75))
+            if ref is not None:
+                lo, hi = float(np.nanmin([lo, np.nanmin(ref)])), float(np.nanmax([hi, np.nanmax(ref)]))
             pad = 0.05 * (hi - lo) if hi > lo else 1.0
             obj_ax.set_ylim(lo - pad, hi + pad)
             obj_ax.set_xlabel('Rollout step')
             obj_ax.set_ylabel(label)
             obj_ax.grid(True)
-            obj_line, = obj_ax.plot([], [], color='darkorchid', label='median over samples')
+            obj_line, = obj_ax.plot([], [], color='darkorchid',
+                                    label='measured' if extra.get('measured') else 'median over samples')
             obj_dot, = obj_ax.plot([], [], 'o', color='darkorchid')
+            ref_line = None
+            if ref is not None:
+                ref_line, = obj_ax.plot([], [], color='seagreen', linestyle='--', drawstyle='steps-post',
+                                        label=extra.get('ref_label'))
             markers = self._goal_markers(obj_ax, goal_events, n_goals)
             obj_ax.legend(loc='lower right', fontsize=8)   # before hiding: the legend copies the marker style
             for _, line, text in markers:
@@ -582,7 +626,7 @@ class Evaluator():
                 text.set_visible(False)
             # fill_between can't be updated in place; the band is redrawn each frame
             obj_plots.append({'ax': obj_ax, 'line': obj_line, 'dot': obj_dot, 'band': None,
-                              'markers': markers,
+                              'markers': markers, 'ref_line': ref_line, 'ref': ref,
                               'label': label, 'med': med, 'q25': q25, 'q75': q75})
         return obj_plots
 
@@ -596,7 +640,12 @@ class Evaluator():
                 p['band'].remove()
             p['band'] = p['ax'].fill_between(steps, p['q25'][:frame_idx + 1], p['q75'][:frame_idx + 1],
                                              color='darkorchid', alpha=0.1)
-            p['ax'].set_title(f"{p['label']}: {p['med'][frame_idx]:.2f}")
+            title = f"{p['label']}: {p['med'][frame_idx]:.2f}"
+            if p['ref_line'] is not None:
+                p['ref_line'].set_data(steps, p['ref'][:frame_idx + 1])
+                if np.isfinite(p['ref'][frame_idx]):
+                    title += f" (reached < {p['ref'][frame_idx]:.2f})"
+            p['ax'].set_title(title)
             for step, line, text in p['markers']:
                 line.set_visible(step <= frame_idx)
                 text.set_visible(step <= frame_idx)
@@ -619,13 +668,20 @@ class Evaluator():
         if not series:
             return
         fig, axs = plt.subplots(len(series), 1, figsize=(8, 4 * len(series)), squeeze=False)
-        for ax, (label, med, q25, q75) in zip(axs[:, 0], series):
+        for ax, (label, med, q25, q75, *rest) in zip(axs[:, 0], series):
+            extra = rest[0] if rest else {}
             steps = list(range(len(med)))
-            ax.plot(steps, med, label='median over samples', color='darkorchid')
-            ax.fill_between(steps, q25, q75, color='darkorchid', alpha=0.1, label='25-75% of samples')
+            if extra.get('measured'):
+                ax.plot(steps, med, label='measured', color='darkorchid')
+            else:
+                ax.plot(steps, med, label='median over samples', color='darkorchid')
+                ax.fill_between(steps, q25, q75, color='darkorchid', alpha=0.1, label='25-75% of samples')
+            if extra.get('ref') is not None:
+                ax.plot(steps, extra['ref'], color='seagreen', linestyle='--', drawstyle='steps-post',
+                        label=extra.get('ref_label'))
             self._goal_markers(ax, goal_events, n_goals)
             ax.set_xlabel('Rollout step')
-            ax.set_ylabel(f'{label} (mean over horizon)')
+            ax.set_ylabel(label if extra.get('measured') else f'{label} (mean over horizon)')
             ax.set_title(f'{label} over rollout')
             ax.grid(True)
             ax.legend()
@@ -656,14 +712,48 @@ class Evaluator():
         q75 = torch.quantile(data, 0.75, dim=1)
         return med.cpu().numpy(), q25.cpu().numpy(), q75.cpu().numpy()
 
+    GOAL_SERIES = ('Goal KL', 'Goal pixel MSE')
+    GOAL_MU_LABEL = 'Goal μ distance'
+
     def _objective_series(self, trainer, data):
-        """``(label, median, q25, q75)`` per objective plot for a rollout.
+        """``(label, median, q25, q75[, extra])`` per objective plot for a rollout.
 
         A goal policy's cost is negated to read as goal KL (lower = closer to
         the goal). The goal + exploration splits rank by a standardized mix,
         which is ~0 at every step, so they plot their raw goal KL and
         exploration terms separately instead. Empty without a CEM planner.
+
+        With a latent goal threshold (``goal_reached_by: mu_ratio |
+        mu_progress | half_gap``) the goal plot shows what the threshold tests instead:
+        the measured ``|mu_goal - mu_k|`` per frame, with ``extra`` =
+        ``{'ref': ..., 'ref_label': ...}``, the distance that counts as reached.
         """
+        series = self._base_objective_series(trainer, data)
+        goal_mu = data.get('goal_mu')
+        if not goal_mu:
+            return series
+        dist = np.array([d for d, _ in goal_mu], dtype=np.float64)
+        reach = np.array([r for _, r in goal_mu], dtype=np.float64)
+        thr = getattr(trainer, 'goal_reached_threshold', None)
+        if trainer.goal_reached_by == 'mu_progress':
+            ref_label = f'reached below {thr:g} × starting distance' if thr is not None else None
+        elif trainer.goal_reached_by == 'half_gap':
+            ref_label = f'reached below {thr:g} × gap from previous goal' if thr is not None else None
+        else:
+            ref_label = f'reached below {thr:g} × distance to next goal' if thr is not None else None
+        extra = {'ref': reach, 'ref_label': ref_label, 'measured': True} if np.isfinite(reach).any() else {'measured': True}
+        mu_series = (self.GOAL_MU_LABEL, dist, dist, dist, extra)
+        out, replaced = [], False
+        for s in series:
+            if s[0] in self.GOAL_SERIES and not replaced:
+                out.append(mu_series)
+                replaced = True
+            else:
+                out.append(s)
+        return out if replaced else [mu_series] + out
+
+    def _base_objective_series(self, trainer, data):
+        """The objective series before the latent goal-threshold swap (see :meth:`_objective_series`)."""
         obj_fun = getattr(trainer, 'obj_fun', None)
         if data.get('teleop'):
             # One measured value per frame, so median = band
@@ -761,7 +851,8 @@ class Evaluator():
         if data.get('teleop'):
             prefix = 'teleop_objective'
         else:
-            prefix = 'goal_objective' if [s[0] for s in series] == ['Goal KL'] else 'planner_objective'
+            prefix = ('goal_objective' if [s[0] for s in series] in (['Goal KL'], [self.GOAL_MU_LABEL])
+                      else 'planner_objective')
         self.plot_planner_objective(series, run_path, epoch=trainer.curr_epoch,
                                     prefix=prefix, title=title, goal_events=goal_events, n_goals=n_goals)
         if n_goals > 1 and data.get('goal_log'):
