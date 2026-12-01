@@ -993,6 +993,9 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         self.teleop_epochs = int(self.closed_cfg.get('teleop_epochs', 0))
         self.teleop_cycle = int(self.closed_cfg.get('teleop_cycle', 10))
         self.teleop_at_start = bool(self.closed_cfg.get('teleop_at_start', False))
+        # closed_loop.teleop_goal_every: each teleop epoch also saves a goal every that many
+        # seconds, as the goal sequence data/goals/<run name>/teleop_eNNN/ (0: off)
+        self.teleop_goal_every = float(self.closed_cfg.get('teleop_goal_every', 0) or 0)
         self.uses_rssm = hasattr(self.model, 'rssm_step') and hasattr(self.model, 'post')
         self.epochs_warmup = config['closed_loop'].get('epochs_warmup', 3)
         self.num_action_samples = self.closed_cfg.get('samples', 100)
@@ -1170,7 +1173,9 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
     GOAL_SUFFIXES = ('.npz', '.png', '.jpg', '.jpeg')
     PLANE_FIELDS = {'yz': [1, 2], 'xy': [0, 1], 'y': [1], 'z': [2]}   # EE [x, y, z] indices the arm moves in
     GOAL_REACHED_UNITS = {'ee': 'm (in-plane EE distance)', 'kl': 'KL',
-                          'mu_ratio': "x the current frame's latent-mean distance to the next goal"}
+                          'mu_ratio': "x the current frame's latent-mean distance to the next goal",
+                          'mu_progress': "x the latent-mean distance to the goal when it was set"}
+    LATENT_RATIO_MODES = ('mu_ratio', 'mu_progress')   # threshold defaults to 0.5
 
     def _load_goal(self, goal_path):
         """
@@ -1189,27 +1194,14 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         ``mu_ratio`` (``|mu_goal - mu_t| / |mu_next_goal - mu_t|``, L2 over the
         posterior means: reached once the current frame is enough closer to this
         goal than to the next one; the last goal compares against the previous
-        goal; threshold defaults to 0.5).
+        goal), or ``mu_progress`` (``|mu_goal - mu_t| / |mu_goal - mu_set|``,
+        where ``mu_set`` is the frame's latent mean when this goal became the
+        target: reached once that distance has shrunk to the threshold's
+        fraction of where it started). Both ratios default to 0.5.
         """
         if not goal_path:
             raise ValueError(f"closed_loop.objective '{self.obj_fun}' needs closed_loop.goal_path")
-        goal_file = Path(goal_path)
-        if not goal_file.is_absolute():
-            goal_file = PROJECT_ROOT / goal_file
-        if not goal_file.exists() and goal_file.suffix == '':
-            named = DATA_PATH / 'goals' / goal_path   # bare name: a goal directory, or <name>.npz
-            goal_file = named if named.is_dir() else named.with_name(f'{named.name}.npz')
-        if not goal_file.exists():
-            raise FileNotFoundError(f"goal_path not found: {goal_file}")
-        if goal_file.is_file():
-            files = [goal_file]
-        else:
-            files = sorted(f for f in goal_file.iterdir() if f.suffix.lower() in self.GOAL_SUFFIXES)
-            if any(f.suffix == '.npz' for f in files):
-                files = [f for f in files if f.suffix == '.npz']   # skip make_goal's .png previews
-        if not files:
-            raise FileNotFoundError(f'no goals ({" | ".join(self.GOAL_SUFFIXES)}) in {goal_file}')
-        self.goal_sequence = [self._read_goal(f) for f in files]
+        self.goal_sequence = [self._read_goal(f) for f in self._goal_files(self._resolve_goal_path(goal_path))]
 
         # When a goal counts as reached (only used with more than one goal)
         self.goal_reached_by = self.closed_cfg.get('goal_reached_by', 'ee')
@@ -1219,11 +1211,14 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
             if self.goal_reached_by not in self.GOAL_REACHED_UNITS:
                 raise ValueError(f"closed_loop.goal_reached_by must be {' | '.join(self.GOAL_REACHED_UNITS)}, "
                                  f"got '{self.goal_reached_by}'")
-            if self.goal_reached_threshold is None and self.goal_reached_by == 'mu_ratio':
+            if self.goal_reached_threshold is None and self.goal_reached_by in self.LATENT_RATIO_MODES:
                 self.goal_reached_threshold = 0.5
             if self.goal_reached_threshold is None:
                 raise ValueError('a goal sequence needs closed_loop.goal_reached_threshold '
                                  '(m for goal_reached_by: ee, KL for kl)')
+            if self.goal_reached_by == 'mu_progress' and not 0.0 < float(self.goal_reached_threshold) < 1.0:
+                raise ValueError('goal_reached_by: mu_progress needs goal_reached_threshold in (0, 1) '
+                                 f'(the fraction of the starting latent distance left), got {self.goal_reached_threshold}')
             self.goal_reached_threshold = float(self.goal_reached_threshold)
             if self.goal_reached_by == 'ee':
                 missing = [g['name'] for g in self.goal_sequence if g['ee_pos'] is None]
@@ -1238,6 +1233,87 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         self.goal_log = []   # per frame: (goal index, reached metric); filled by _goal_progress
         self.goal_events = []   # (goal_log index, goal index) each time a goal is reached
         self._set_goal(0)
+
+    def _resolve_goal_path(self, goal_path):
+        """``goal_path`` (a path, relative to the project, or a bare name under data/goals/) -> existing Path."""
+        goal_file = Path(goal_path)
+        if not goal_file.is_absolute():
+            goal_file = PROJECT_ROOT / goal_file
+        if not goal_file.exists() and goal_file.suffix == '':
+            named = DATA_PATH / 'goals' / goal_path   # bare name: a goal directory, or <name>.npz
+            goal_file = named if named.is_dir() else named.with_name(f'{named.name}.npz')
+        if not goal_file.exists():
+            raise FileNotFoundError(f"goal path not found: {goal_file}")
+        return goal_file
+
+    def _goal_files(self, goal_file):
+        """A goal file -> ``[it]``; a goal sequence directory -> its goals in visit (filename) order."""
+        if goal_file.is_file():
+            files = [goal_file]
+        else:
+            files = sorted(f for f in goal_file.iterdir() if f.suffix.lower() in self.GOAL_SUFFIXES)
+            if any(f.suffix == '.npz' for f in files):
+                files = [f for f in files if f.suffix == '.npz']   # skip make_goal's .png previews
+        if not files:
+            raise FileNotFoundError(f'no goals ({" | ".join(self.GOAL_SUFFIXES)}) in {goal_file}')
+        return files
+
+    def select_closest_goal(self, collection, frame, cond=None, by='mu', load=False):
+        """
+        Pick the goal (or goal sequence) in ``collection`` whose initial state is
+        closest to the current one, in the model's latent space.
+
+        ``collection`` is a directory (path or name under data/goals/, as
+        ``goal_path``) of candidates: each subdirectory is a goal sequence whose
+        initial state is its first goal (e.g. the ``teleop_goal_every``
+        snapshots of a demo), and each goal file directly in it is a single
+        goal. ``frame`` ``[3 * n_views, h, w]`` is the current processed frame
+        and ``cond`` its CVAE condition ``[cond]`` (``cond_state``; a
+        conditional model needs it), as for :meth:`_goal_progress`.
+
+        ``by``: ``'mu'`` -- L2 distance between the posterior means; ``'kl'`` --
+        ``KL(q(z | frame) || q(z | initial goal))``, the direction
+        ``goal_reached_by: kl`` and the goal objective use.
+
+        Returns ``(path, scores)``: the chosen candidate's path and
+        ``{path: distance}`` for every candidate, closest first. ``load=True``
+        also makes it the planner's goal (as ``_load_goal(path)``).
+        """
+        if by not in ('mu', 'kl'):
+            raise ValueError(f"select_closest_goal: by must be 'mu' or 'kl', got '{by}'")
+        root = self._resolve_goal_path(collection)
+        if not root.is_dir():
+            raise ValueError(f'select_closest_goal needs a directory of goals / goal sequences, got {root}')
+        candidates = sorted(p for p in root.iterdir() if p.is_dir() and any(
+            f.suffix.lower() in self.GOAL_SUFFIXES for f in p.iterdir()))
+        singles = [f for f in root.iterdir() if f.is_file() and f.suffix.lower() in self.GOAL_SUFFIXES]
+        if any(f.suffix == '.npz' for f in singles):
+            singles = [f for f in singles if f.suffix == '.npz']   # skip make_goal's .png previews
+        candidates += sorted(singles)
+        if not candidates:
+            raise FileNotFoundError(f'no goals or goal sequences in {root}')
+        c = None
+        if self.model.cond_size:
+            if cond is None:
+                raise ValueError('select_closest_goal: a conditional model needs the current frame\'s cond')
+            c = torch.as_tensor(cond, dtype=torch.float32, device=self.device)[None, None]
+        with torch.no_grad():
+            mu, log_var, _ = self.model.encode_posterior(frame[None, None].to(self.device), cond=c)
+        mu, log_var = mu[:, -1].float(), log_var[:, -1].float()
+        scores = {}
+        for cand in candidates:
+            mu_g, log_var_g = self._goal_posterior(self._read_goal(self._goal_files(cand)[0]))
+            if by == 'mu':
+                scores[cand] = torch.linalg.norm(mu_g - mu).item()
+            else:
+                scores[cand] = self._kl_diag_gaussian(mu, log_var, mu_g, log_var_g).item()
+        scores = dict(sorted(scores.items(), key=lambda kv: kv[1]))
+        best = next(iter(scores))
+        print(f"[goal] closest initial state in {root.name} by {by}: '{best.name}' ({scores[best]:.3g}; "
+              f"{len(scores)} candidates, farthest {max(scores.values()):.3g})")
+        if load:
+            self._load_goal(best)
+        return best, scores
 
     def _read_goal(self, goal_file):
         """One goal file -> ``{'name', 'image' [3 * n_views, h, w], 'ee_pos' (3,) or None}``.
@@ -1293,6 +1369,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         finger = np.nan if goal['finger'] is None else goal['finger']
         self.goal_idx = i
         self._goal_hits = 0                                                     # consecutive frames within the threshold
+        self._goal_d0 = None                                                    # mu_progress: |mu_goal - mu| when set
         self.goal_image = goal['image']                                         # for the eval video
         self.goal_ee_pos = goal['ee_pos']
         self._goal_x = goal['image'][None, None].to(self.device)                # [1, 1, 3, h, w]
@@ -1314,7 +1391,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
     # Everything _load_goal / _set_goal set, swapped out for an eval_goal_path eval
     GOAL_STATE = ('obj_fun', 'goal_sequence', 'goal_reached_by', 'goal_reached_threshold',
                   'goal_reached_steps', 'goal_ee_fields', 'goal_log', 'goal_events', 'goal_idx',
-                  '_goal_hits', 'goal_image', 'goal_ee_pos', '_goal_x', '_goal_c',
+                  '_goal_hits', '_goal_d0', 'goal_image', 'goal_ee_pos', '_goal_x', '_goal_c',
                   'mu_goal', 'log_var_goal', 'goal_recon')
 
     @contextmanager
@@ -1349,15 +1426,18 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         ``goal_reached_steps`` frames. ``frame`` ``[3, h, w]`` is the processed
         frame just captured, ``obs`` the EE position where it was taken, ``cond``
         its CVAE condition ``[cond]`` (``cond_state``; needed by a conditional
-        model with ``goal_reached_by: kl | mu_ratio``). Logs
+        model with ``goal_reached_by: kl | mu_ratio | mu_progress``). Logs
         ``(goal index, metric)`` to ``goal_log`` (metric NaN for a single goal
-        or a failed EE read).
+        or a failed EE read). ``mu_progress`` takes a goal's starting distance
+        from the first good frame it is the target for (the frame that
+        reached the previous goal, or the rollout's first frame).
         """
         if self.goal_image is None:
             return
         n = len(self.goal_sequence)
         obs = np.asarray(obs, dtype=np.float32)
         metric = float('nan')
+        mu = None   # this frame's posterior mean, once encoded
         if n > 1 and (obs != 0).any():   # all zeros: failed TF read
             if self.goal_reached_by == 'ee':
                 f = self.goal_ee_fields
@@ -1373,6 +1453,13 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                     if self.goal_reached_by == 'kl':
                         metric = self._kl_diag_gaussian(mu, log_var, self.mu_goal.float(),
                                                         self.log_var_goal.float()).item()
+                    elif self.goal_reached_by == 'mu_progress':
+                        # |mu_goal - mu_t| / |mu_goal - mu_set|: fraction of the starting distance left
+                        dist = torch.linalg.norm(self.mu_goal.float() - mu).item()
+                        if self._goal_d0 is None:
+                            self._goal_d0 = dist
+                        # Set while already on it (e.g. two identical snapshots in a row): reached
+                        metric = 0.0 if self._goal_d0 < 1e-6 else dist / self._goal_d0
                     else:   # mu_ratio: |mu_goal - mu_t| / |mu_next - mu_t|
                         # The last goal has no next one: compare against the previous goal
                         other = self.goal_idx + 1 if self.goal_idx + 1 < n else self.goal_idx - 1
@@ -1391,21 +1478,27 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                   f"next: '{self.goal_sequence[self.goal_idx + 1]['name']}'")
             self.goal_events.append((len(self.goal_log) - 1, self.goal_idx))
             self._set_goal(self.goal_idx + 1)
+            if self.goal_reached_by == 'mu_progress' and mu is not None:
+                # The new goal's starting distance is from this frame, where the switch happened
+                self._goal_d0 = torch.linalg.norm(self.mu_goal.float() - mu).item()
         elif self._goal_hits == self.goal_reached_steps:
             print(f"[goal] reached the last goal {n}/{n} '{name}' ({metric:.3g}); holding it")
             self.goal_events.append((len(self.goal_log) - 1, self.goal_idx))
 
     def _goal_mu(self, i):
         """Posterior mean ``[1, Z]`` of goal ``i`` of the sequence, with its own condition."""
-        goal = self.goal_sequence[i]
+        return self._goal_posterior(self.goal_sequence[i])[0]
+
+    def _goal_posterior(self, goal):
+        """A :meth:`_read_goal` goal -> its posterior ``(mu, log_var)`` ``[1, Z]``, with its own condition."""
         x = goal['image'][None, None].to(self.device)
         c = None
         if self.model.cond_size:
             finger = np.nan if goal['finger'] is None else goal['finger']
             c = cond_state(self.cond_fields, goal['ee_pos'], finger, goal['effort']).to(self.device)[None, None]
         with torch.no_grad():
-            mu, _, _ = self.model.encode_posterior(x, cond=c)
-        return mu[:, -1].float()
+            mu, log_var, _ = self.model.encode_posterior(x, cond=c)
+        return mu[:, -1].float(), log_var[:, -1].float()
 
     def _encode_goal(self, c_t):
         """Goal posterior ``(mu_goal, log_var_goal)`` ``[1, Z]``, with condition ``c_t`` ``[1, cond]``."""
@@ -1517,8 +1610,15 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         mode = self._action_mode(epoch)
         print(f"Epoch {epoch} rollout: {mode} actions")
         teleop = mode == 'teleop'
+        goal_snaps = None
         if teleop:
             self._start_teleop(epoch)
+            if self.teleop_goal_every > 0:
+                from src.make_goal import GoalSnapshotter
+                goal_snaps = GoalSnapshotter(self.teleop_goal_every, {
+                    'source': 'trainer_teleop', 'run': str(self.config['run_path']), 'epoch': epoch,
+                    'camera': (self.config.get('hardware') or {}).get('camera'),
+                    'plane': getattr(self.env, 'plane', None)})
         self.reset_goal_sequence()   # each rollout starts from home at the first goal
 
         self._init_cem_mu_sig()
@@ -1594,6 +1694,9 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
             # until the next frame.
             if 'action' in (info or {}):   # legacy WX200 env: keep the sampled action
                 act = torch.as_tensor(info['action'], dtype=torch.float32, device=self.device)
+            if goal_snaps is not None:
+                # The frame the model sees (env.render()), so the goal preprocesses like it
+                goal_snaps.offer(img, obs, info, t=tick)
             if self.state_log is not None:
                 # obs is the EE position as the action starts, i.e. where img was taken
                 self.state_log.add(img, obs, act, epoch=epoch, rollout=self.num_logged_rollouts,
@@ -1675,6 +1778,11 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
             if log_pending:
                 self.state_log.set_last_action(self.env.take_applied())
             self.env.set_mode('policy')   # also stops the arm
+            if goal_snaps is not None:
+                out = DATA_PATH / 'goals' / Path(self.config['run_path']).name / f'teleop_e{epoch:03d}'
+                if out.exists() and any(out.glob('*.npz')):   # e.g. a resumed run redoing this epoch
+                    out = out.with_name(f"{out.name}_{time.strftime('%Y%m%d_%H%M%S')}")
+                goal_snaps.save(out)
         else:
             self.env.step(np.zeros(self.action_dim))
         if self.state_log is not None:

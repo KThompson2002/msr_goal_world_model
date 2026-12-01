@@ -106,13 +106,14 @@ def enter_pressed():
     return False
 
 
-def run_episode(env, rec, num_steps, period, policy=None, desc=''):
+def run_episode(env, rec, num_steps, period, policy=None, desc='', goals=None):
     """
     Record one paced episode into ``rec``. ``policy(step) -> action``, or None
     for teleop. Frame k is captured right before action k is sent. Pressing
     Enter in this terminal ends the episode early (``num_steps`` is then just
     the upper limit); it is kept as a normal, complete episode. Returns True if
-    the episode was cut short by a camera failure.
+    the episode was cut short by a camera failure. ``goals``: a
+    :class:`src.make_goal.GoalSnapshotter` offered every frame.
     """
     teleop = policy is None
     action_dim = env.action_space.low.shape[0]
@@ -150,6 +151,8 @@ def run_episode(env, rec, num_steps, period, policy=None, desc=''):
             info = info or {}
             # Commanded action in effect (gripper binarized); teleop: placeholder until the next frame
             rec.add(frame, obs, info.get('action', act), t=last_send, info=info)
+            if goals is not None:
+                goals.offer(frame, obs, info, t=tick)
         if teleop and not truncated and len(rec):
             # Let the last action run its full period so its average is comparable
             time.sleep(max(0.0, tick + period - time.time()))
@@ -188,7 +191,16 @@ def main():
                         help='No prompts: keep every episode and wait --pause s between them.')
     parser.add_argument('--pause', type=float, default=None,
                         help='--auto break between episodes (default: scan.pause_sec).')
+    parser.add_argument('--goal-every', type=float, default=0.0,
+                        help='teleop: also save a goal snapshot every GOAL_EVERY s of each kept episode, '
+                             'as the goal sequence data/goals/<goal-name>/<episode>/000.npz, ... (0: off).')
+    parser.add_argument('--goal-name', default=None,
+                        help='--goal-every: goal collection under data/goals/ (default: the library name).')
     args = parser.parse_args()
+    if args.goal_every < 0:
+        parser.error('--goal-every must be >= 0')
+    if args.goal_every and args.source != 'teleop':
+        parser.error('--goal-every is for teleop episodes')
 
     config = load_config(args.config)
     hw_cfg = dict(config.get('hardware') or {})
@@ -254,9 +266,15 @@ def main():
                 policy = lambda k: env.action_space.sample()  # noqa: E731
 
             rec = library.begin(args.source, **meta)
+            goals = None
+            if args.goal_every:
+                from src.make_goal import GoalSnapshotter   # local: make_goal imports this module
+                goals = GoalSnapshotter(args.goal_every, {'source': 'teleop_demo', 'library': args.library,
+                                                          'config': args.config, 'camera': hw_cfg.get('camera'),
+                                                          'plane': getattr(env, 'plane', None)})
             try:
                 truncated = run_episode(env, rec, num_steps, period, policy,
-                                        desc=f'{args.source} {ep + 1}/{num_episodes}')
+                                        desc=f'{args.source} {ep + 1}/{num_episodes}', goals=goals)
             except KeyboardInterrupt:
                 rec.discard()
                 print('\nInterrupted: this episode was discarded; earlier ones are saved.')
@@ -270,6 +288,10 @@ def main():
                 saved += 1
                 print(f"Saved {entry['file']} ({entry['length']} frames, "
                       f"mean period {entry['mean_period'] or 0:.3f}s)")
+                if goals is not None:
+                    from src.make_goal import GOAL_PATH
+                    goals.save(GOAL_PATH / (args.goal_name or args.library) / Path(entry['file']).stem,
+                               episode_file=entry['file'])
         print(f'\nDone: {saved} new episodes, {len(library)} total in {library.path}')
     except KeyboardInterrupt:
         pass

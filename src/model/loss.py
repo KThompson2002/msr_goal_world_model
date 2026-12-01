@@ -30,6 +30,10 @@ class RSSMLoss(nn.Module):
         self.lam = loss_params['lambda']
         self.free_nats = loss_params.get('free_nats', 0.0)
         self.anneal_mode = loss_params['kld_anneal_mode']
+        # Dreamer-style KL balancing: the representation term (gradient to the posterior)
+        # gets ``kl_balance_mix``, the dynamics term (gradient to the prior) the rest.
+        self.kl_balance = loss_params.get('kl_balance', False)
+        self.kl_balance_mix = loss_params.get('kl_balance_mix', 0.8)
         self.image_loss = loss_params.get('image_loss', 'nll')
 
     def kld_anneal(self, epoch):
@@ -41,7 +45,8 @@ class RSSMLoss(nn.Module):
         if self.anneal_mode == 'const':
             return self.beta
         if self.anneal_mode == 'linear':
-            return self.beta * ((epoch + 1) / self.num_epochs)
+            # Capped at beta so resumed / extended runs don't overshoot it
+            return self.beta * min(1.0, (epoch + 1) / max(1, self.num_epochs))
         raise NotImplementedError(f"Annealing mode {self.anneal_mode} not supported!")
 
     def kl_divergence(self, mu_q, logvar_q, mu_p, logvar_p):
@@ -98,13 +103,15 @@ class RSSMLoss(nn.Module):
         else:
             raise NotImplementedError(f"image_loss '{self.image_loss}' not supported!")
 
-        # Posterior-vs-prior KL with free-nats clamp + beta annealing.
-        kld = self.kl_divergence(
-            tr["mu_posts"],
-            tr["log_var_posts"],
-            tr["mu_priors"],
-            tr["log_var_priors"],
-        )
+        # Posterior-vs-prior KL (optionally balanced) with free-nats clamp + beta annealing.
+        mu_q, lv_q = tr["mu_posts"], tr["log_var_posts"]
+        mu_p, lv_p = tr["mu_priors"], tr["log_var_priors"]
+        if self.kl_balance:
+            kld_rep = self.kl_divergence(mu_q, lv_q, mu_p.detach(), lv_p.detach())
+            kld_dyn = self.kl_divergence(mu_q.detach(), lv_q.detach(), mu_p, lv_p)
+            kld = self.kl_balance_mix * kld_rep + (1.0 - self.kl_balance_mix) * kld_dyn
+        else:
+            kld = self.kl_divergence(mu_q, lv_q, mu_p, lv_p)
         kld = torch.clamp(kld, min=self.free_nats).mean()
         kld = self.kld_anneal(epoch) * kld
 

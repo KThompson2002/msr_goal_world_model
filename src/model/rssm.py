@@ -72,6 +72,18 @@ class RSSME2C(nn.Module):
         self.past_length = past_length
         self.pred_length = pred_length
 
+        # How the posterior/prior variance heads are bounded (``_bound_log_var``):
+        #   'none'     -- raw head output (original behaviour; only ``reparameterize`` clamps std).
+        #   'clamp'    -- hard clamp to [log_var_min, log_var_max]. Zero gradient outside the
+        #                 range, so a variance that falls below the floor stays there.
+        #   'softplus' -- PlaNet/Dreamer-style soft floor: std = softplus(raw) + min_std.
+        self.var_floor = conv_params.get('var_floor', 'none')
+        if self.var_floor not in ('none', 'clamp', 'softplus'):
+            raise ValueError(f"vae.var_floor must be none | clamp | softplus, got {self.var_floor!r}")
+        self.min_std = conv_params.get('min_std', 0.1)
+        self.log_var_min = conv_params.get('log_var_min', -6.0)
+        self.log_var_max = conv_params.get('log_var_max', 2.0)
+
         self.dummy_u = torch.zeros((1, self.control_size)).to(self.device)
 
         # Encoder / decoder. ``in_image_shape[0]`` stacks ``past_length`` RGB
@@ -108,6 +120,14 @@ class RSSME2C(nn.Module):
             nn.ReLU(),
             nn.Linear(64, 2 * self.stochastic_size),
         )
+
+    def _bound_log_var(self, log_var):
+        """Map a variance head's raw output to the log-variance used everywhere (``var_floor``)."""
+        if self.var_floor == 'softplus':
+            return 2.0 * torch.log(nn.functional.softplus(log_var) + self.min_std)
+        if self.var_floor == 'clamp':
+            return torch.clamp(log_var, min=self.log_var_min, max=self.log_var_max)
+        return log_var
 
     def reparameterize(self, mu, log_var):
         """Standard VAE reparameterization trick with std clamped for stability."""
@@ -152,6 +172,7 @@ class RSSME2C(nn.Module):
 
         stats = self.prior(h_next[-1])
         mu, log_var = stats.chunk(2, dim=-1)
+        log_var = self._bound_log_var(log_var)
         z_next = self.reparameterize(mu, log_var)
         return h_next, z_next, mu, log_var
 
@@ -173,6 +194,7 @@ class RSSME2C(nn.Module):
             enc = self.encoder(x, None if cond is None else cond[:, t])
             stats = self.post(enc)
             mu, log_var = stats.chunk(2, dim=-1)
+            log_var = self._bound_log_var(log_var)
             z = self.reparameterize(mu, log_var)
             mus.append(mu)
             log_vars.append(log_var)
@@ -285,6 +307,7 @@ class RSSME2C(nn.Module):
             enc = self.encoder(x0.to(self.device), self._cond(c0))
             stats = self.post(enc)
             mu, log_var = stats.chunk(2, dim=-1)
+            log_var = self._bound_log_var(log_var)
             z = self.reparameterize(mu, log_var)
 
             frames = []

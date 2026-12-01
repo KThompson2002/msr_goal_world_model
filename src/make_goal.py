@@ -17,6 +17,10 @@ a conditional model encode the goal, and lets eval report the distance to it.
     # sequence data/goals/cup_task/000.npz, 001.npz, ... (Ctrl-C or --count stops)
     python -m src.make_goal --config configs_final/hardware_cvae_yz_2 --local --live --every 1.0 --name cup_task
 
+Teleop demos recorded for the buffer can make goal sequences as they go
+(:class:`GoalSnapshotter`): ``src.collect --goal-every SEC``, the scan's
+``scan.teleop_goal_every`` and the trainer's ``closed_loop.teleop_goal_every``.
+
 File contents::
 
     image          (H, W, 3) uint8   native RGB frame
@@ -172,7 +176,62 @@ def stream_live(config_name, local, home, every, count, out_dir):
         print(f'Saved {saved} goals to {out_dir}')
 
 
-def save_goal(out, image, ee_pos, finger, effort, meta, extras=None):
+class GoalSnapshotter:
+    """
+    Turn a teleop demo into a goal sequence: a snapshot every ``every`` s of
+    recording time (the first one at the first frame), saved by :meth:`save`
+    as ``out_dir/000.npz, 001.npz, ...`` in the same format as ``--live
+    --every``. Snapshots stay in memory until :meth:`save`, so the control
+    loop doesn't wait on disk writes and a discarded demo leaves no goals.
+
+    Call :meth:`offer` with every recorded frame; frames without an image or
+    with an all-zero EE position (failed TF read) are passed over, and the
+    next good frame takes the snapshot. ``meta`` goes into every goal's meta.
+    """
+    def __init__(self, every, meta=None):
+        if every <= 0:
+            raise ValueError(f'goal snapshot period must be > 0, got {every}')
+        self.every = float(every)
+        self.meta = dict(meta or {})
+        self.snaps = []
+        self._t0 = None
+        self._next = None
+
+    def __len__(self):
+        return len(self.snaps)
+
+    def offer(self, image, ee_pos, info=None, t=None):
+        """One recorded frame (RGB ``image``, its EE position and the step's ``info``); True if snapshotted."""
+        t = time.time() if t is None else t
+        if self._t0 is None:
+            self._t0 = self._next = t
+        ee_pos = np.asarray(ee_pos, dtype=np.float32).reshape(-1)
+        if t < self._next or image is None or ee_pos.shape != (3,) or not np.any(ee_pos):
+            return False
+        info = info or {}
+        meta = {**self.meta, 'index': len(self.snaps), 't': round(t - self._t0, 3)}
+        self.snaps.append((np.array(image, dtype=np.uint8), ee_pos.copy(),
+                           float(info.get('finger', np.nan)), float(info.get('finger_effort', np.nan)),
+                           meta, {n: np.array(f, dtype=np.uint8) for n, f in live_extras(info).items()}))
+        # Next snapshot is due a full period after this one was due (keeps the grid, skips missed ticks)
+        while self._next <= t:
+            self._next += self.every
+        return True
+
+    def save(self, out_dir, **meta):
+        """Write the snapshots as the goal sequence ``out_dir`` (``meta`` added to each); returns how many."""
+        out_dir = Path(out_dir)
+        if out_dir.exists() and any(out_dir.glob('*.npz')):
+            raise FileExistsError(f'{out_dir} already holds goals; not mixing two demos in one sequence')
+        for i, (image, ee_pos, finger, effort, snap_meta, extras) in enumerate(self.snaps):
+            save_goal(out_dir / f'{i:03d}.npz', image, ee_pos, finger, effort, {**snap_meta, **meta},
+                      extras, verbose=False)
+        if self.snaps:
+            print(f'Saved {len(self.snaps)} goal snapshots (every {self.every:g} s) to {out_dir}')
+        return len(self.snaps)
+
+
+def save_goal(out, image, ee_pos, finger, effort, meta, extras=None, verbose=True):
     """Write one goal (``.npz``) and its ``.png`` preview(s); ``extras``: ``{camera: RGB frame}``."""
     extras = extras or {}
     meta['created'] = datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
@@ -188,6 +247,8 @@ def save_goal(out, image, ee_pos, finger, effort, meta, extras=None):
     for n, f in extras.items():
         cv2.imwrite(str(out.with_name(f'{out.stem}_{n}.png')),
                     cv2.cvtColor(np.asarray(f, dtype=np.uint8), cv2.COLOR_RGB2BGR))
+    if not verbose:
+        return
     if extras:
         print(f'  + {", ".join(extras)} camera image(s)')
     # print(f'Saved {out} ({image.shape[1]}x{image.shape[0]}, '

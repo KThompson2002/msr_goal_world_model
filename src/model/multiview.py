@@ -231,7 +231,7 @@ class MultiViewRSSME2C(RSSME2C):
 # Settings whose meaning a tensor shape can't show; they must match the source run
 _WARM_START_SAME = (('vae', 'conditional', False), ('vae', 'cond_fields', None),
                     ('vae', 'cond_normalize', False), ('vae', 'enc_kernel_size', None), ('vae', 'dec_kernel_size', None),
-                    ('vae', 'stride', None), ('vae', 'pad', None),
+                    ('vae', 'stride', None), ('vae', 'pad', None), ('vae', 'var_floor', 'none'),
                     ('trans', 'stochastic_size', None), ('trans', 'deterministic_size', None),
                     ('data', 'image_size', 64))
 
