@@ -363,6 +363,8 @@ class Evaluator():
         mu = trainer.init_control.clone()
         sigma = trainer.sigma.clone()
         trainer.reset_goal_sequence()
+        # Goal collection (closed_loop.goal_select): target the sequence closest to the first frame
+        trainer.select_rollout_goal(first_frame, obs, cond_buffer[-1] if fields else None)
         goal_idx = []   # goal targeted at each step (a goal sequence moves through several)
 
         saved_state = torch.zeros((max_steps, 3 + A + 1), device='cpu')

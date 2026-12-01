@@ -1198,10 +1198,40 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         where ``mu_set`` is the frame's latent mean when this goal became the
         target: reached once that distance has shrunk to the threshold's
         fraction of where it started). Both ratios default to 0.5.
+
+        A *collection* (a directory of goal sequences, e.g. ``teleop_goal_every``
+        / ``collect --goal-every`` demos) needs ``closed_loop.goal_select: mu |
+        kl``: each rollout then targets the sequence whose first goal is closest
+        to the rollout's first frame (:meth:`select_closest_goal`). Until that
+        first frame, the collection's first sequence stands in.
         """
         if not goal_path:
             raise ValueError(f"closed_loop.objective '{self.obj_fun}' needs closed_loop.goal_path")
-        self.goal_sequence = [self._read_goal(f) for f in self._goal_files(self._resolve_goal_path(goal_path))]
+        root = self._resolve_goal_path(goal_path)
+        self.goal_collection = None
+        self._goal_select_pending = False
+        if self._is_goal_collection(root):
+            self.goal_select = self.closed_cfg.get('goal_select')
+            if self.goal_select not in ('mu', 'kl'):
+                raise ValueError(f'{root} is a collection of goal sequences; set closed_loop.goal_select: mu | kl '
+                                 f'to pick the closest one each rollout (got {self.goal_select!r}), '
+                                 f'or point the goal path at one sequence in it')
+            self.goal_collection = root
+            self._goal_initials = {}   # candidate path -> its first goal (_read_goal), read once
+            candidates = self._goal_candidates(root)
+            print(f"[goal] collection {root.name}: {len(candidates)} candidates; each rollout targets the one "
+                  f"whose first goal is closest to its first frame (by {self.goal_select})")
+            root = candidates[0]   # stand-in until the first rollout frame picks one
+        self._load_goal_sequence(root)
+
+    @staticmethod
+    def _is_goal_collection(path):
+        """A directory with goal sequence subdirectories (a plain sequence directory holds goal files only)."""
+        return path.is_dir() and any(p.is_dir() for p in path.iterdir())
+
+    def _load_goal_sequence(self, goal_file):
+        """Load one goal or goal sequence (an existing path) as the planner's target; see :meth:`_load_goal`."""
+        self.goal_sequence = [self._read_goal(f) for f in self._goal_files(goal_file)]
 
         # When a goal counts as reached (only used with more than one goal)
         self.goal_reached_by = self.closed_cfg.get('goal_reached_by', 'ee')
@@ -1282,16 +1312,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         if by not in ('mu', 'kl'):
             raise ValueError(f"select_closest_goal: by must be 'mu' or 'kl', got '{by}'")
         root = self._resolve_goal_path(collection)
-        if not root.is_dir():
-            raise ValueError(f'select_closest_goal needs a directory of goals / goal sequences, got {root}')
-        candidates = sorted(p for p in root.iterdir() if p.is_dir() and any(
-            f.suffix.lower() in self.GOAL_SUFFIXES for f in p.iterdir()))
-        singles = [f for f in root.iterdir() if f.is_file() and f.suffix.lower() in self.GOAL_SUFFIXES]
-        if any(f.suffix == '.npz' for f in singles):
-            singles = [f for f in singles if f.suffix == '.npz']   # skip make_goal's .png previews
-        candidates += sorted(singles)
-        if not candidates:
-            raise FileNotFoundError(f'no goals or goal sequences in {root}')
+        candidates = self._goal_candidates(root)
         c = None
         if self.model.cond_size:
             if cond is None:
@@ -1300,9 +1321,14 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         with torch.no_grad():
             mu, log_var, _ = self.model.encode_posterior(frame[None, None].to(self.device), cond=c)
         mu, log_var = mu[:, -1].float(), log_var[:, -1].float()
+        cache = getattr(self, '_goal_initials', None)
+        if cache is None:
+            cache = self._goal_initials = {}
         scores = {}
         for cand in candidates:
-            mu_g, log_var_g = self._goal_posterior(self._read_goal(self._goal_files(cand)[0]))
+            if cand not in cache:   # read from disk once; encoded every time (the encoder trains)
+                cache[cand] = self._read_goal(self._goal_files(cand)[0])
+            mu_g, log_var_g = self._goal_posterior(cache[cand])
             if by == 'mu':
                 scores[cand] = torch.linalg.norm(mu_g - mu).item()
             else:
@@ -1312,8 +1338,36 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         print(f"[goal] closest initial state in {root.name} by {by}: '{best.name}' ({scores[best]:.3g}; "
               f"{len(scores)} candidates, farthest {max(scores.values()):.3g})")
         if load:
-            self._load_goal(best)
+            self._load_goal_sequence(best)   # keeps goal_collection: the next rollout selects again
         return best, scores
+
+    def _goal_candidates(self, root):
+        """A collection's candidates: its goal sequence subdirectories, then the goal files directly in it."""
+        if not root.is_dir():
+            raise ValueError(f'a goal collection must be a directory of goals / goal sequences, got {root}')
+        candidates = sorted(p for p in root.iterdir() if p.is_dir() and any(
+            f.suffix.lower() in self.GOAL_SUFFIXES for f in p.iterdir()))
+        singles = [f for f in root.iterdir() if f.is_file() and f.suffix.lower() in self.GOAL_SUFFIXES]
+        if any(f.suffix == '.npz' for f in singles):
+            singles = [f for f in singles if f.suffix == '.npz']   # skip make_goal's .png previews
+        candidates += sorted(singles)
+        if not candidates:
+            raise FileNotFoundError(f'no goals or goal sequences in {root}')
+        return candidates
+
+    def select_rollout_goal(self, frame, obs, cond=None):
+        """
+        With a goal collection (``goal_select``): on the rollout's first good
+        frame (after :meth:`reset_goal_sequence`), target the sequence whose
+        first goal is closest to it. Call before planning on that frame; a
+        no-op otherwise. Frames with a failed EE read (all-zero ``obs``) wait.
+        """
+        if not getattr(self, '_goal_select_pending', False):
+            return
+        if not np.any(np.asarray(obs, dtype=np.float32)):
+            return
+        self._goal_select_pending = False
+        self.select_closest_goal(self.goal_collection, frame, cond, by=self.goal_select, load=True)
 
     def _read_goal(self, goal_file):
         """One goal file -> ``{'name', 'image' [3 * n_views, h, w], 'ee_pos' (3,) or None}``.
@@ -1382,17 +1436,19 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         self._encode_goal(self._goal_c)
 
     def reset_goal_sequence(self):
-        """Start a rollout at the first goal."""
+        """Start a rollout at the first goal (with a goal collection: pick one on the first frame)."""
         if self.goal_image is not None:
             self._set_goal(0)
             self.goal_log = []
             self.goal_events = []
+            self._goal_select_pending = getattr(self, 'goal_collection', None) is not None
 
     # Everything _load_goal / _set_goal set, swapped out for an eval_goal_path eval
     GOAL_STATE = ('obj_fun', 'goal_sequence', 'goal_reached_by', 'goal_reached_threshold',
                   'goal_reached_steps', 'goal_ee_fields', 'goal_log', 'goal_events', 'goal_idx',
                   '_goal_hits', '_goal_d0', 'goal_image', 'goal_ee_pos', '_goal_x', '_goal_c',
-                  'mu_goal', 'log_var_goal', 'goal_recon')
+                  'mu_goal', 'log_var_goal', 'goal_recon',
+                  'goal_collection', 'goal_select', '_goal_select_pending', '_goal_initials')
 
     @contextmanager
     def eval_goals(self):
@@ -1733,6 +1789,8 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                 # obs: EE position read as this action starts, i.e. where img was taken
                 # cond_buffer.append(torch.as_tensor(np.asarray(obs)[self.cond_fields], dtype=torch.float32))
                 cond_buffer.append(cond_state(self.cond_fields, obs, info['finger'], info['finger_effort']))
+            # Goal collection: the first frame picks this rollout's sequence (the first action is random)
+            self.select_rollout_goal(frame_buffer[-1], obs, cond_buffer[-1] if self.cond_fields else None)
             # self._goal_progress(frame_buffer[-1], obs)   # goal sequence: move on once this goal is reached
             self._goal_progress(frame_buffer[-1], obs, cond_buffer[-1] if self.cond_fields else None)
 
