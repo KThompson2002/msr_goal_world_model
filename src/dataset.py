@@ -138,6 +138,7 @@ class SequenceDataset(torch.utils.data.Dataset):
             raise ValueError('data.libraries is empty')
 
         self.frames, self.actions, self.ee_pos, self.episodes = [], [], [], []   # per kept episode
+        self.robot_state = []   # per kept episode: (T', 5) [x, y, z, finger, effort] (cond_state)
         self.recording = None
         for lib_cfg in libraries:
             lib_cfg = {'name': lib_cfg} if isinstance(lib_cfg, str) else lib_cfg
@@ -216,10 +217,12 @@ class SequenceDataset(torch.utils.data.Dataset):
             frames = np.stack([preprocess_np(f, self.data_cfg) for f in ep['images'][::k]])
             self.frames.append(torch.from_numpy(frames))   # (T', h, w, 3) uint8
             self.actions.append(torch.from_numpy(skip_actions(ep['action'], k, hold_idx)))
+            # Position at each kept frame (read as its action started), not averaged
+            effort = ep['finger_effort'][::k] if 'finger_effort' in ep else np.nan
+            # All of [x, y, z, finger, effort] (cond_state; zeros on a failed TF read), for episode_sequences
+            self.robot_state.append(cond_state(list(range(5)), ep['ee_pos'][::k], ep['finger'][::k], effort))
             if self.conditional:
-                # Position at each kept frame (read as its action started), not averaged
                 # self.ee_pos.append(torch.from_numpy(ep['ee_pos'][::k][:, self.cond_fields].astype(np.float32)))
-                effort = ep['finger_effort'][::k] if 'finger_effort' in ep else np.nan
                 state = cond_state(self.cond_fields, ep['ee_pos'][::k], ep['finger'][::k], effort)
                 self.ee_pos.append(state)
 
@@ -275,6 +278,48 @@ class SequenceDataset(torch.utils.data.Dataset):
         train = [i for i, (e, _) in enumerate(self.index) if e not in self.test_episodes]
         test = [i for i, (e, _) in enumerate(self.index) if e in self.test_episodes]
         return torch.utils.data.Subset(self, train), torch.utils.data.Subset(self, test)
+
+    def episode_sequences(self, split='train', proprio_fields=None):
+        """
+        Whole episodes as step sequences for the Dreamer-style model (src/model/dreamer_rssm.py).
+
+        Returns ``(frames [N, 3, h, w] uint8, prev_actions [N, A], is_first [N] bool, proprio [N, P] or None)``,
+        the ``split`` ('train' | 'test' | 'all') episodes laid end to end. ``prev_actions[k]`` is the action that
+        led to frame k (library action k-1; zero at an episode start). With ``proprio_fields`` (indices into
+        ``[x, y, z, finger, effort]``) each frame's robot state is returned; frames with a failed reading (all-zero
+        EE position, or a NaN field) are dropped and the next kept frame starts a new episode, since the model
+        can't filter through a frame without its state.
+        """
+        if split not in ('train', 'test', 'all'):
+            raise ValueError(f"split must be train | test | all, got '{split}'")
+        frames, acts, first, props = [], [], [], []
+        dropped = 0
+        for e in range(len(self.frames)):
+            if (split == 'train' and e in self.test_episodes) or (split == 'test' and e not in self.test_episodes):
+                continue
+            f, a = self.frames[e], self.actions[e]
+            prev = torch.cat([torch.zeros(1, a.shape[1]), a[:-1]]).float()
+            start = torch.zeros(len(f), dtype=torch.bool)
+            start[0] = True
+            keep = torch.ones(len(f), dtype=torch.bool)
+            if proprio_fields:
+                s = self.robot_state[e]
+                keep = s[:, :3].ne(0).any(dim=-1) & torch.isfinite(s[:, proprio_fields]).all(dim=-1)
+                # A kept frame right after a dropped one starts a new episode (zero action, reset state)
+                after_gap = torch.cat([torch.tensor([True]), ~keep[:-1]])
+                start = start | after_gap
+                prev[start] = 0.0
+                props.append(s[keep][:, proprio_fields].float())
+                dropped += int((~keep).sum())
+            frames.append(f[keep].movedim(-1, -3).contiguous())   # (h, w, 3) -> (3, h, w), still uint8
+            acts.append(prev[keep])
+            first.append(start[keep])
+        if not frames:
+            raise ValueError(f'no {split} episodes')
+        if dropped:
+            print(f'[SequenceDataset] episode_sequences: dropped {dropped} frames with a failed robot-state read')
+        return (torch.cat(frames), torch.cat(acts), torch.cat(first),
+                torch.cat(props) if proprio_fields else None)
 
     def __len__(self):
         return len(self.index)

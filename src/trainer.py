@@ -111,6 +111,7 @@ class BaseTrainer():
             model.parameters(),
             lr=config['trans']['alpha'],
             weight_decay=config['trans']['weight_decay'],
+            eps=float(config['trans'].get('adam_eps', 1e-8)),   # Dreamer configs: 1e-5 (DreamerV2)
         )
         self.policy = None  # kept for forward-compat with hardware trainer
 
@@ -120,6 +121,9 @@ class BaseTrainer():
         loss_type = config['loss'].get('loss_type', None)
         if loss_type in ('rssm', 'uncertainty'):
             self.model_criterion = RSSMLoss(config['train']['num_epochs'], config['loss'])
+        elif loss_type == 'dreamer':   # trans.model: dreamer (src/model/dreamer_rssm.py)
+            from src.model.dreamer_rssm import DreamerLoss
+            self.model_criterion = DreamerLoss(config['train']['num_epochs'], config['loss'])
         else:
             raise NotImplementedError(f'Loss type "{loss_type}" not supported!')
 

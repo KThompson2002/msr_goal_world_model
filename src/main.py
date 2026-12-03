@@ -77,8 +77,54 @@ def _check_conditional(config):
             raise ValueError(f'vae.cond_normalize needs cond_low and cond_high with {n} values (one per cond_fields)')
 
 
+def is_dreamer_config(config):
+    """``trans.model: dreamer``: the filtering RSSM of src/model/dreamer_rssm.py (default ``rssm``, the window model)."""
+    model = config['trans'].get('model', 'rssm')
+    if model not in ('rssm', 'dreamer'):
+        raise ValueError(f"trans.model must be rssm | dreamer, got '{model}'")
+    return model == 'dreamer'
+
+
+def _check_dreamer(config):
+    """What the Dreamer model supports (src/model/dreamer_rssm.py, src/dreamer_trainer.py)."""
+    dreamer = is_dreamer_config(config)
+    if dreamer != (config['loss'].get('loss_type') == 'dreamer'):
+        raise ValueError('trans.model: dreamer and loss.loss_type: dreamer go together')
+    if not dreamer:
+        return
+    if cond_fields(config):
+        raise ValueError('the Dreamer model takes the robot state as an observation (trans.proprio_obs_fields), '
+                         'not as a CVAE condition: set vae.conditional False')
+    if len(config_views(config)) > 1:
+        raise ValueError('the Dreamer model is single-camera (no vae.views)')
+    policy = config.get('closed_loop', {}).get('policy')
+    if 'data' not in config or policy not in ('hardware', 'hardware_offline'):
+        raise ValueError("the Dreamer model trains on episode libraries (a data: block) with "
+                         f"closed_loop.policy hardware | hardware_offline, got {policy!r}")
+    if config['trans']['past_length'] != 1 or config['trans']['pred_length'] != 1:
+        raise ValueError('the Dreamer model has no windows: set trans.past_length 1 and pred_length 1 '
+                         '(sequence length is train.seq_len)')
+
+
 def _build_model(config, device):
-    """Instantiate the RSSM world model from config."""
+    """Instantiate the world model from config: the Dreamer-style filtering RSSM with ``trans.model: dreamer``,
+    otherwise the window model."""
+    if is_dreamer_config(config):
+        from src.model.dreamer_rssm import DreamerRSSM
+        trans = config['trans']
+        return DreamerRSSM(
+            enc_latent_size=config['vae']['enc_latent_size'],
+            stochastic_size=trans['stochastic_size'],
+            deterministic_size=trans['deterministic_size'],
+            hidden_size=trans.get('hidden_size', 200),
+            control_size=trans['control_size'],
+            conv_params=config['vae'],
+            device=device,
+            min_std=config['vae'].get('min_std', 0.1),
+            proprio_fields=trans.get('proprio_obs_fields'),
+            proprio_low=trans.get('proprio_low'),
+            proprio_high=trans.get('proprio_high'),
+        )
     vae = config['vae']
     views = config_views(config)
     # Extra cameras (vae.views): same model with a per-view encoder/decoder
@@ -109,6 +155,12 @@ def _build_trainer(dataset, model, config, device):
     """Pick the right trainer based on ``config['closed_loop']['policy']``."""
     if config.get('closed_loop', {}).get('closed_loop', False):
         policy_type = config['closed_loop'].get('policy', None)
+        if is_dreamer_config(config):
+            from src.dreamer_trainer import DreamerHardwareOfflineTrainer
+            if policy_type == 'hardware_offline':
+                return DreamerHardwareOfflineTrainer(dataset, model, config, device)
+            raise NotImplementedError(f'Dreamer model: closed_loop.policy {policy_type!r} is not ported yet '
+                                      f'(hardware_offline only)')
         if policy_type == 'random':
             return ClosedLoopRandomTrainer(dataset, model, config, device)
         if policy_type in ('informative', 'maxdyn', 'pixel', 'eig', 'goal'):
@@ -162,6 +214,7 @@ def main():
     config = _load_config(config_name)
     _check_conditional(config)
     check_views(config)
+    _check_dreamer(config)
     set_seed(config.get('seed', 0))
     config_save = copy.deepcopy(config)
 

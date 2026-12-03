@@ -30,10 +30,17 @@ class RSSMLoss(nn.Module):
         self.lam = loss_params['lambda']
         self.free_nats = loss_params.get('free_nats', 0.0)
         self.anneal_mode = loss_params['kld_anneal_mode']
-        # Dreamer-style KL balancing: the representation term (gradient to the posterior)
-        # gets ``kl_balance_mix``, the dynamics term (gradient to the prior) the rest.
+        # Dreamer-style KL balancing: ``kl_balance_mix`` weights the term on ``kl_balance_side``,
+        # the other term gets the rest. 'prior' (the term whose gradient trains the prior) is
+        # DreamerV2; 'posterior' (default) is how this was first ported, kept so configs trained
+        # with it reproduce.
         self.kl_balance = loss_params.get('kl_balance', False)
         self.kl_balance_mix = loss_params.get('kl_balance_mix', 0.8)
+        self.kl_balance_side = loss_params.get('kl_balance_side', 'posterior')
+        if self.kl_balance_side not in ('posterior', 'prior'):
+            raise ValueError(f"loss.kl_balance_side must be posterior | prior, got '{self.kl_balance_side}'")
+        if self.anneal_mode not in ('const', 'linear'):
+            raise NotImplementedError(f"Annealing mode {self.anneal_mode} not supported!")
         self.image_loss = loss_params.get('image_loss', 'nll')
 
     def kld_anneal(self, epoch):
@@ -109,7 +116,8 @@ class RSSMLoss(nn.Module):
         if self.kl_balance:
             kld_rep = self.kl_divergence(mu_q, lv_q, mu_p.detach(), lv_p.detach())
             kld_dyn = self.kl_divergence(mu_q.detach(), lv_q.detach(), mu_p, lv_p)
-            kld = self.kl_balance_mix * kld_rep + (1.0 - self.kl_balance_mix) * kld_dyn
+            w_rep = self.kl_balance_mix if self.kl_balance_side == 'posterior' else 1.0 - self.kl_balance_mix
+            kld = w_rep * kld_rep + (1.0 - w_rep) * kld_dyn
         else:
             kld = self.kl_divergence(mu_q, lv_q, mu_p, lv_p)
         kld = torch.clamp(kld, min=self.free_nats).mean()
