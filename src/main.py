@@ -156,11 +156,13 @@ def _build_trainer(dataset, model, config, device):
     if config.get('closed_loop', {}).get('closed_loop', False):
         policy_type = config['closed_loop'].get('policy', None)
         if is_dreamer_config(config):
-            from src.dreamer_trainer import DreamerHardwareOfflineTrainer
+            from src.dreamer_trainer import DreamerHardwareOfflineTrainer, DreamerHardwareTrainer
             if policy_type == 'hardware_offline':
                 return DreamerHardwareOfflineTrainer(dataset, model, config, device)
-            raise NotImplementedError(f'Dreamer model: closed_loop.policy {policy_type!r} is not ported yet '
-                                      f'(hardware_offline only)')
+            if policy_type == 'hardware':
+                return DreamerHardwareTrainer(dataset, model, config, device)   # robot eval (train.eval_only)
+            raise NotImplementedError(f'Dreamer model: closed_loop.policy {policy_type!r} is not ported '
+                                      f'(hardware_offline | hardware)')
         if policy_type == 'random':
             return ClosedLoopRandomTrainer(dataset, model, config, device)
         if policy_type in ('informative', 'maxdyn', 'pixel', 'eig', 'goal'):

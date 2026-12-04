@@ -17,6 +17,9 @@ a conditional model encode the goal, and lets eval report the distance to it.
     # sequence data/goals/cup_task/000.npz, 001.npz, ... (Ctrl-C or --count stops)
     python -m src.make_goal --config configs_final/hardware_cvae_yz_2 --local --live --every 1.0 --name cup_task
 
+    # live, from a chosen height (m, base_link z) instead of home; hardware.start_z_range isn't used here
+    python -m src.make_goal --config configs_final/hardware_cvae_yz_2 --local --live --start-z 0.95 --name drawer
+
 Teleop demos recorded for the buffer can make goal sequences as they go
 (:class:`GoalSnapshotter`): ``src.collect --goal-every SEC``, the scan's
 ``scan.teleop_goal_every`` and the trainer's ``closed_loop.teleop_goal_every``.
@@ -48,7 +51,7 @@ import numpy as np
 
 from src.collect import LIBRARY_PATH, PROJECT_ROOT, ask, load_config
 from src.episode_store import EpisodeLibrary, extra_names
-from src.remote_env import make_hardware_env, uses_ros
+from src.remote_env import make_hardware_env, move_to_height, uses_ros
 
 GOAL_PATH = PROJECT_ROOT / "data" / "goals"
 SETTLE_SEC = 1.0   # let the arm stop moving before the live capture
@@ -110,11 +113,13 @@ def live_meta(env, hw_cfg, config_name, image, source='live'):
             'plane': getattr(env, 'plane', None)}
 
 
-def from_live(config_name, local, home):
+def from_live(config_name, local, home, start_z=None):
     """Teleop to the goal pose and capture it -> (image, ee_pos, finger, meta, extras)."""
     with live_env(config_name, local) as (env, hw_cfg):
         if home:
             env.reset()
+            if start_z is not None:
+                move_to_height(env, start_z)
         env.set_mode('teleop')
         if ask('Drive the arm to the goal pose with the keyboard teleop. '
                'Enter: capture | q: quit > ').lower() == 'q':
@@ -133,7 +138,7 @@ def from_live(config_name, local, home):
         return image, ee_pos, finger, effort, live_meta(env, hw_cfg, config_name, image), live_extras(info)
 
 
-def stream_live(config_name, local, home, every, count, out_dir):
+def stream_live(config_name, local, home, every, count, out_dir, start_z=None):
     """
     Capture a goal every ``every`` s while the keyboard teleop drives, as the
     goal sequence ``out_dir/000.npz, 001.npz, ...`` (filename order = visit
@@ -144,6 +149,8 @@ def stream_live(config_name, local, home, every, count, out_dir):
     with live_env(config_name, local) as (env, hw_cfg):
         if home:
             env.reset()
+            if start_z is not None:
+                move_to_height(env, start_z)
         env.set_mode('teleop')
         print(f'Drive with the keyboard teleop; a goal is saved every {every:g} s from the first '
               f'key press{f" ({count} goals)" if count else ""}. Ctrl-C stops.')
@@ -270,6 +277,9 @@ def main():
     parser.add_argument('--local', action='store_true',
                         help='--live: run the Stretch env in this process even if the config says robot: remote.')
     parser.add_argument('--no-home', action='store_true', help='--live: start teleop from the current pose.')
+    parser.add_argument('--start-z', type=float,
+                        help='--live: after homing, move the EE to this height (m, base_link z) before the teleop '
+                             '(default: start at home).')
     parser.add_argument('--force', action='store_true', help='Overwrite an existing goal.')
     parser.add_argument('--every', type=float,
                         help='--live: save a goal every EVERY s while you teleop, as the goal sequence '
@@ -281,6 +291,11 @@ def main():
         parser.error('give exactly one of --library or --live')
     if args.live and not args.config:
         parser.error('--live needs --config')
+    if args.start_z is not None:
+        if not args.live or args.no_home:
+            parser.error('--start-z needs --live, without --no-home')
+        if args.start_z <= 0:
+            parser.error('--start-z must be > 0 (metres)')
     if args.every is not None:
         if not args.live:
             parser.error('--every needs --live')
@@ -290,14 +305,16 @@ def main():
         if out_dir.exists() and any(out_dir.iterdir()):
             # --force can't help: leftover goals past the new count would stay in the sequence
             parser.error(f'{out_dir} is not empty; pick a new --name')
-        stream_live(args.config, args.local, not args.no_home, args.every, args.count, out_dir)
+        stream_live(args.config, args.local, not args.no_home, args.every, args.count, out_dir,
+                    start_z=args.start_z)
         return
     out = GOAL_PATH / f'{args.name}.npz'
     if out.exists() and not args.force:
         parser.error(f'{out} exists; use --force to overwrite')
 
     if args.live:
-        image, ee_pos, finger, effort, meta, extras = from_live(args.config, args.local, home=not args.no_home)
+        image, ee_pos, finger, effort, meta, extras = from_live(args.config, args.local, home=not args.no_home,
+                                                               start_z=args.start_z)
     else:
         image, ee_pos, finger, effort, meta, extras = from_library(args.library, args.episode, args.step)
     if not np.isfinite(finger):

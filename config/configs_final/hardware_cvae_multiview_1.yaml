@@ -65,7 +65,7 @@ data:
 train:
   dataset: hardware_stretch_yz_3hz_v8
   batch_size: 128                   # 2 cameras: needs more GPU memory than one (batch 32 peaks ~1.4 GiB)
-  num_epochs: 100
+  num_epochs: 110
   device: cuda:0
   render: False
   save: True
@@ -73,12 +73,22 @@ train:
   plot_freq: 10000
   train_ratio: 0.9
   # warm_start_path: runs/hardware/hardware_cvae_12   # a trained single-camera run with this condition
-  # load_path: runs/hardware/hardware_multiview_1
-  eval_only: False
+  load_path: runs/hardware/hardware_cvae_1
+  eval_only: True
+  resume: True
 closed_loop:
   closed_loop: True
+  eval_videos: all
   policy: hardware
-  objective: pixel
+  objective: goal
+  goal_select: mu
+  goal_path: stretch_yz_v17  # data/goals/cup_up.npz (a bare name), or a path from the repo root
+  goal_reached_by: mu_ratio
+  # goal_reached_threshold: 6e5
+  goal_reached_threshold: 1.0
+  goal_reached_steps: 1
+
+  eval_num_rollout_steps: 100 
   hardware: True
   epochs_warmup: 0
   num_batches: 100

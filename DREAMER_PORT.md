@@ -139,19 +139,40 @@ Diagnostic script, kept in the scratchpad (not in the repo; copy it in to keep i
      velocity gripper and v10 has no dz.
    - Proposed next run: `hardware_dreamer_yz_1` on v6+v7, about 40 epochs, then rerun the diagnostic.
 
+### Phase 2b: playback of an online run (`closed_loop.replay_log`)
+- **`src/dreamer_trainer.py`:** the offline trainer replays an online run's `state_log.pt` like
+  `HardwareOfflineTrainer`: a FIFO of `buffer_capacity` *steps* seeded with the library, then per epoch the
+  `demo_every` demo, training, and that epoch's logged rollout(s) (one episode per `split_segments` segment).
+  The buffer is checkpointed, so playback resumes. Held-out scoring tiles every test episode.
+- **`src/dataset.py`:** the per-episode part of `episode_sequences` is now `step_sequence` / `cat_sequences`, shared
+  with the replay; `episode_sequences(episodes=[...])` picks episodes (used for demos).
+- **`config/configs_final/hardware_dreamer_yz_1.yaml`:** playback of `hardware_cvae_13` (v8 seed + 100 logged
+  rollouts), robot state (y, z, finger), all of v9 held out. Output: `runs/hardware/hardware_dreamer_1`.
+
+### Phases 3–4 (eval only): robot eval
+- **`DreamerHardwareTrainer` (`src/dreamer_trainer.py`):** a `ClosedLoopHardwareTrainer` subclass, `policy: hardware`
+  with `train.eval_only: True`. Env, goal sequences / collections, `eval_goal_path` and videos are reused.
+  - `plan(h, z, mu, sigma)`: CEM with the window model's settings and warm start; `score`: minus the distance from
+    `goal_pred` of the imagined prior means to the goal's embedding, `closed_loop.goal_reduce: mean | min | last`
+    over the horizon (`goal_next_step` scores step 1).
+  - Goals, latent reached tests (`kl`, `mu_ratio`, `mu_progress`, `half_gap`) and `goal_select` use the goal
+    embedding `goal_embed_stats(frame, robot state)`; goals need EE position (+ finger / effort if used).
+- **`Evaluator._collect_dreamer_hardware_rollout` (`src/eval.py`):** same timing and returned dict as the window
+  model's. Step k plans from `img_step(s_{k-1}, a_{k-1})` (the action still running), so CEM doesn't delay the
+  action; after frame k, `obs_step` with its robot state. No image or a failed robot-state read restarts the filter
+  (`observe_first`) at the next good frame. Objective plot: "Goal-space distance".
+- **`src/trainer.py`:** the frame encodings for the goal tests go through `_frame_posterior` (CVAE behaviour
+  unchanged), which the Dreamer trainer overrides.
+- **`config/configs_final/hardware_dreamer_yz_1_eval.yaml`:** `hardware_cvae_multiview_14`'s robot setup without
+  the wrist camera; `stretch_yz_v16` goals, `goal_reached_by: ee`.
+- Tested offline against a fake env playing back a v9 episode: CEM about 0.02 s per action (CVAE: 0.2 s), goal
+  selection (mu, kl), `ee` and `half_gap` switching, dropped frames, failed EE reads, all video layouts.
+
 ## Remaining phases
 
-3. **Robot trainer (`DreamerHardwareTrainer`):**
-   - update the state after every real step, with resets at rollout start and after dropped frames;
-   - add each step to the sequence buffer;
-   - run CEM from the current state, keeping the existing loop (smoothing, shift warm start);
-   - scoring functions: `goal` (goal head vs `g(goal)`, mean or min over the horizon), `informative` (round-trip
-     KL), `maxdyn`, `goal_informative`;
-   - goal posterior, reached tests and goal selection in goal-embedding space, with the `half_gap` radius floor
-     above.
-4. **Robot eval rollout and video (`src/eval.py`):** a Dreamer version of `_collect_hardware_rollout`, including
-   the teleop monitor.
-5. **Online training loop, resume, robot configs.**
+3. **Robot trainer, rest:** `informative`, `maxdyn` and `goal_informative` scores; the `half_gap` radius floor.
+4. **Eval:** the teleop monitor (`eval_teleop`).
+5. **Online training loop on the robot** (`learn` / `collect_rollouts` adding to the sequence buffer), resume.
 
-Not planned for now: multi-view, `pixel` / `goal_pixel` / `goal_mse` objectives, `replay_log` replay, demos
-(`demo_every`).
+Not planned for now: multi-view, `pixel` / `goal_pixel` / `goal_mse` objectives, demos on the robot
+(`demo_every` online; playback replays them).

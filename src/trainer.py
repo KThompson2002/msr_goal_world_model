@@ -926,7 +926,7 @@ class ClosedLoopInformativeTrainer(ClosedLoopRandomTrainer):
 import matplotlib.pyplot as plt
 import cv2
 # ROS-free: rclpy is imported only when the configured env runs ROS in-process
-from src.remote_env import control_period, make_hardware_env, uses_ros
+from src.remote_env import control_period, make_hardware_env, move_to_random_start, start_z_range, uses_ros
 from src.state_log import StateLog, log_states_enabled, split_segments
 from src.multiview_dataset import config_views, stack_views, view_data_cfgs
 class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
@@ -961,6 +961,8 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
             if not rclpy.ok():
                 rclpy.init()
         self.env = make_hardware_env(hw_cfg)
+        # hardware.start_z_range: rollouts start at a random EE height (None: off)
+        self.start_z_range = start_z_range(hw_cfg, self.env)
         # Stretch and remote envs are ready once constructed; the legacy WX200
         # env needs the /wx200/reset handshake spun from here.
         if (hw_cfg or {}).get('robot', 'wx200') == 'wx200':
@@ -1322,14 +1324,9 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
             raise ValueError(f"select_closest_goal: by must be 'mu' or 'kl', got '{by}'")
         root = self._resolve_goal_path(collection)
         candidates = self._goal_candidates(root)
-        c = None
-        if self.model.cond_size:
-            if cond is None:
-                raise ValueError('select_closest_goal: a conditional model needs the current frame\'s cond')
-            c = torch.as_tensor(cond, dtype=torch.float32, device=self.device)[None, None]
-        with torch.no_grad():
-            mu, log_var, _ = self.model.encode_posterior(frame[None, None].to(self.device), cond=c)
-        mu, log_var = mu[:, -1].float(), log_var[:, -1].float()
+        if self.model.cond_size and cond is None:
+            raise ValueError('select_closest_goal: a conditional model needs the current frame\'s cond')
+        mu, log_var = self._frame_posterior(frame, cond)
         cache = getattr(self, '_goal_initials', None)
         if cache is None:
             cache = self._goal_initials = {}
@@ -1508,13 +1505,8 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                 f = self.goal_ee_fields
                 metric = float(np.linalg.norm(obs[f] - self.goal_ee_pos[f]))
             else:
-                c = None
-                if self.model.cond_size:
-                    # c = torch.as_tensor(obs[self.cond_fields], device=self.device)[None, None]
-                    c = torch.as_tensor(cond, dtype=torch.float32, device=self.device)[None, None]
+                mu, log_var = self._frame_posterior(frame, cond)
                 with torch.no_grad():
-                    mu, log_var, _ = self.model.encode_posterior(frame[None, None].to(self.device), cond=c)
-                    mu, log_var = mu[:, -1].float(), log_var[:, -1].float()
                     if self.goal_reached_by == 'kl':
                         metric = self._kl_diag_gaussian(mu, log_var, self.mu_goal.float(),
                                                         self.log_var_goal.float()).item()
@@ -1562,6 +1554,19 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
     def _goal_mu(self, i):
         """Posterior mean ``[1, Z]`` of goal ``i`` of the sequence, with its own condition."""
         return self._goal_posterior(self.goal_sequence[i])[0]
+
+    def _frame_posterior(self, frame, cond=None):
+        """
+        The current frame's latent for the goal tests (reached tests, goal selection, the eval's goal distance):
+        frame ``[3 * n_views, h, w]`` with its condition ``cond`` ``[cond]`` (conditional model) -> ``(mu, log_var)``
+        ``[1, Z]`` fp32, the posterior of a one-frame window. The Dreamer trainer embeds it in its goal space instead.
+        """
+        c = None
+        if self.model.cond_size:
+            c = torch.as_tensor(cond, dtype=torch.float32, device=self.device)[None, None]
+        with torch.no_grad():
+            mu, log_var, _ = self.model.encode_posterior(frame[None, None].to(self.device), cond=c)
+        return mu[:, -1].float(), log_var[:, -1].float()
 
     def _goal_posterior(self, goal):
         """A :meth:`_read_goal` goal -> its posterior ``(mu, log_var)`` ``[1, Z]``, with its own condition."""
@@ -1684,6 +1689,10 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         mode = self._action_mode(epoch)
         print(f"Epoch {epoch} rollout: {mode} actions")
         teleop = mode == 'teleop'
+        if self.start_z_range is not None:
+            # Home first: after an eval or the warmup epoch the arm is wherever it stopped
+            self.env.reset()
+            move_to_random_start(self.env, self.config.get('hardware'))
         goal_snaps = None
         if teleop:
             self._start_teleop(epoch)

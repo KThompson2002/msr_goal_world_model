@@ -36,12 +36,73 @@ import numpy as np
 DEFAULT_HOST = '127.0.0.1'
 DEFAULT_PORT = 6000
 REMOTE_KEYS = ('host', 'port', 'connect_timeout')   # client-only config keys
-TRAINER_KEYS = ('control_period', 'log_states')     # read by the trainer/scan, not the env
+TRAINER_KEYS = ('control_period', 'log_states', 'start_z_range')   # read by the trainer/collection, not the env
 
 
 def control_period(hw_cfg):
     """Minimum seconds between actions (the trainer and scan wait out the rest)."""
     return float((hw_cfg or {}).get('control_period', 0.0))
+
+
+def start_z_range(hw_cfg, env=None):
+    """
+    ``hardware.start_z_range``: ``[low, high]`` EE heights (m, base_link) that training rollouts, evals and data
+    collection start from, or None (off: start at home). With ``env``, also checks that it can move in z.
+    """
+    z_range = (hw_cfg or {}).get('start_z_range')
+    if z_range is None:
+        return None
+    if not isinstance(z_range, (list, tuple)) or len(z_range) != 2 or not 0.0 < float(z_range[0]) <= float(z_range[1]):
+        raise ValueError(f'hardware.start_z_range must be [low, high] in metres (base_link z), got {z_range!r}')
+    if env is not None and 'z' not in (getattr(env, 'plane', None) or ''):
+        raise ValueError(f"hardware.start_z_range needs a motion plane with z (yz | z), "
+                         f"got {getattr(env, 'plane', None)!r}")
+    return float(z_range[0]), float(z_range[1])
+
+
+def move_to_height(env, target, tol=0.01, stall_s=2.0, dt=0.1, settle_s=0.5):
+    """
+    Drive the EE to height ``target`` (m, base_link z). Call right after ``env.reset()`` (arm retracted, policy mode).
+    Uses normal ``step`` velocities, so cbf_filter's limits apply. If the arm stops getting closer for ``stall_s`` (a
+    CBF wall, lost TF) it warns and stays there. Returns the measured height (NaN without a reading).
+    """
+    if 'z' not in (getattr(env, 'plane', None) or ''):
+        raise ValueError(f"a start height needs a motion plane with z (yz | z), got {getattr(env, 'plane', None)!r}")
+    axis = env.plane.index('z')
+    speed = float(env.action_space.high[axis])
+    stop = np.zeros(env.action_space.low.shape[0], dtype=np.float32)
+    best, best_time, z = np.inf, time.monotonic(), np.nan
+    try:
+        obs = env.step(stop)[0]
+        while True:
+            act = stop.copy()
+            if np.any(obs):   # all zeros: failed TF read, stay put
+                z = float(obs[2])
+                err = target - z
+                if abs(err) <= tol:
+                    break
+                if abs(err) < best - 0.002:
+                    best, best_time = abs(err), time.monotonic()
+                act[axis] = np.clip(2.0 * err, -speed, speed)
+            if time.monotonic() - best_time > stall_s:
+                env.get_logger().warning(f'Start height: stopped at z={z:.3f} m, short of {target:.3f} m '
+                                         f'(CBF limit or no EE position?)')
+                break
+            obs = env.step(act)[0]
+            time.sleep(dt)
+    finally:
+        env.step(stop)
+    time.sleep(settle_s)   # the first frame shouldn't show the arm still moving
+    print(f'Start height: z={z:.3f} m (target {target:.3f})')
+    return z
+
+
+def move_to_random_start(env, hw_cfg):
+    """:func:`move_to_height` with a height drawn uniformly from ``hardware.start_z_range``; a no-op without it."""
+    z_range = start_z_range(hw_cfg, env)
+    if z_range is not None:
+        # Own generator: a resumed run (same config seed) doesn't repeat the same heights
+        move_to_height(env, float(np.random.default_rng().uniform(*z_range)))
 
 
 def get_authkey():

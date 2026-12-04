@@ -279,47 +279,30 @@ class SequenceDataset(torch.utils.data.Dataset):
         test = [i for i, (e, _) in enumerate(self.index) if e in self.test_episodes]
         return torch.utils.data.Subset(self, train), torch.utils.data.Subset(self, test)
 
-    def episode_sequences(self, split='train', proprio_fields=None):
+    def episode_sequences(self, split='train', proprio_fields=None, episodes=None):
         """
         Whole episodes as step sequences for the Dreamer-style model (src/model/dreamer_rssm.py).
 
         Returns ``(frames [N, 3, h, w] uint8, prev_actions [N, A], is_first [N] bool, proprio [N, P] or None)``,
-        the ``split`` ('train' | 'test' | 'all') episodes laid end to end. ``prev_actions[k]`` is the action that
-        led to frame k (library action k-1; zero at an episode start). With ``proprio_fields`` (indices into
-        ``[x, y, z, finger, effort]``) each frame's robot state is returned; frames with a failed reading (all-zero
-        EE position, or a NaN field) are dropped and the next kept frame starts a new episode, since the model
-        can't filter through a frame without its state.
+        the ``split`` ('train' | 'test' | 'all') episodes laid end to end, or with ``episodes`` (ids into
+        ``self.episodes``) those, in that order. Each episode goes through :func:`step_sequence`.
         """
         if split not in ('train', 'test', 'all'):
             raise ValueError(f"split must be train | test | all, got '{split}'")
-        frames, acts, first, props = [], [], [], []
-        dropped = 0
-        for e in range(len(self.frames)):
-            if (split == 'train' and e in self.test_episodes) or (split == 'test' and e not in self.test_episodes):
-                continue
-            f, a = self.frames[e], self.actions[e]
-            prev = torch.cat([torch.zeros(1, a.shape[1]), a[:-1]]).float()
-            start = torch.zeros(len(f), dtype=torch.bool)
-            start[0] = True
-            keep = torch.ones(len(f), dtype=torch.bool)
-            if proprio_fields:
-                s = self.robot_state[e]
-                keep = s[:, :3].ne(0).any(dim=-1) & torch.isfinite(s[:, proprio_fields]).all(dim=-1)
-                # A kept frame right after a dropped one starts a new episode (zero action, reset state)
-                after_gap = torch.cat([torch.tensor([True]), ~keep[:-1]])
-                start = start | after_gap
-                prev[start] = 0.0
-                props.append(s[keep][:, proprio_fields].float())
-                dropped += int((~keep).sum())
-            frames.append(f[keep].movedim(-1, -3).contiguous())   # (h, w, 3) -> (3, h, w), still uint8
-            acts.append(prev[keep])
-            first.append(start[keep])
-        if not frames:
+        if episodes is None:
+            episodes = [e for e in range(len(self.frames))
+                        if not ((split == 'train' and e in self.test_episodes)
+                                or (split == 'test' and e not in self.test_episodes))]
+        parts, dropped = [], 0
+        for e in episodes:
+            *seq, d = step_sequence(self.frames[e], self.actions[e], self.robot_state[e], proprio_fields)
+            parts.append(seq)
+            dropped += d
+        if not parts:
             raise ValueError(f'no {split} episodes')
         if dropped:
             print(f'[SequenceDataset] episode_sequences: dropped {dropped} frames with a failed robot-state read')
-        return (torch.cat(frames), torch.cat(acts), torch.cat(first),
-                torch.cat(props) if proprio_fields else None)
+        return cat_sequences(parts)
 
     def __len__(self):
         return len(self.index)
@@ -334,3 +317,38 @@ class SequenceDataset(torch.utils.data.Dataset):
         if self.conditional:
             item += (self.ee_pos[e][s:s + P],)
         return item
+
+
+def step_sequence(frames, actions, robot_state, proprio_fields=None):
+    """
+    One episode as a step sequence for the Dreamer-style model: ``frames (T, h, w, 3)`` uint8, ``actions (T, A)``
+    (action k starts at frame k), ``robot_state (T, 5)`` (:func:`src.utils.cond_state` of all fields).
+
+    Returns ``(frames [N, 3, h, w] uint8, prev_actions [N, A], is_first [N] bool, proprio [N, P] or None,
+    dropped)``. ``prev_actions[k]`` is the action that led to frame k (action k-1; zero at the start). With
+    ``proprio_fields`` (indices into ``[x, y, z, finger, effort]``) each frame's robot state is returned; frames with
+    a failed reading (all-zero EE position, or a NaN field) are dropped and the next kept frame starts a new episode,
+    since the model can't filter through a frame without its state.
+    """
+    frames = torch.as_tensor(frames)
+    a = torch.as_tensor(actions).float()
+    prev = torch.cat([torch.zeros(1, a.shape[1]), a[:-1]])
+    start = torch.zeros(len(frames), dtype=torch.bool)
+    start[0] = True
+    keep = torch.ones(len(frames), dtype=torch.bool)
+    prop = None
+    if proprio_fields:
+        s = torch.as_tensor(robot_state)
+        keep = s[:, :3].ne(0).any(dim=-1) & torch.isfinite(s[:, proprio_fields]).all(dim=-1)
+        # A kept frame right after a dropped one starts a new episode (zero action, reset state)
+        start = start | torch.cat([torch.tensor([True]), ~keep[:-1]])
+        prev[start] = 0.0
+        prop = s[keep][:, proprio_fields].float()
+    return (frames[keep].movedim(-1, -3).contiguous(), prev[keep], start[keep], prop, int((~keep).sum()))
+
+
+def cat_sequences(parts):
+    """Lay :func:`step_sequence` results ``(frames, prev_actions, is_first, proprio)`` end to end."""
+    frames, acts, first, props = zip(*parts)
+    return (torch.cat(frames), torch.cat(acts), torch.cat(first),
+            None if props[0] is None else torch.cat(props))

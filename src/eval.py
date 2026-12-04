@@ -19,6 +19,7 @@ from src.data_gen.gen_fetch import (
     process_image,
 )
 from src.multiview_dataset import config_views
+from src.remote_env import move_to_random_start
 from src.utils import cond_fields, cond_state
 
 
@@ -331,7 +332,11 @@ class Evaluator():
 
         ``saved_state`` rows: ``[EE x, y, z, commanded action..., best CEM cost]``
         (teleop: the applied command, and NaN for the cost).
+
+        The Dreamer-style model runs :meth:`_collect_dreamer_hardware_rollout` instead.
         """
+        if getattr(trainer.model, 'is_dreamer', False):
+            return self._collect_dreamer_hardware_rollout(trainer, max_steps)
         model = trainer.model
         device = trainer.device
         env = trainer.env
@@ -345,6 +350,7 @@ class Evaluator():
 
         model.eval()
         obs, _ = env.reset()
+        move_to_random_start(env, trainer.config.get('hardware'))   # hardware.start_z_range; no-op without it
         first_raw = env.render()
         if first_raw is None:
             raise RuntimeError('No image from the robot camera after reset')
@@ -548,6 +554,156 @@ class Evaluator():
             'pred_len': pred_len,
         }
 
+    # Frames shown per prediction in the eval videos (the window model shows pred_length = 4)
+    DREAMER_VIDEO_PRED = 4
+
+    def _collect_dreamer_hardware_rollout(self, trainer, max_steps):
+        """:meth:`_collect_hardware_rollout` for the Dreamer-style model (``DreamerHardwareTrainer``), same timing and
+        same returned dict, planning from the filtered state instead of a frame window.
+
+        The model's state ``s_k`` is filtered frame by frame: ``obs_step(s_{k-1}, a_{k-1}, (frame k, robot state
+        k))``, where ``a_{k-1}`` is the action sent at frame k-1 (zero after the reset), as in training. Step k plans
+        before frame k is captured, from the state predicted after the action still running (the prior step
+        ``img_step(s_{k-1}, a_{k-1})``), so the plan's first action is the one sent right after frame k; it is not
+        delayed by the planning. The filter restarts (``observe_first``) after a frame the model can't use: no image,
+        or a failed robot-state read.
+
+        Video: the reconstruction of frame k is decoded from ``s_k`` (posterior mean), and the prediction imagines from
+        ``s_k`` under the plan that was sent (its first action is the one sent at frame k). The goal plot is the goal-
+        space distance of the CEM samples (lower is closer).
+        """
+        model, device, env = trainer.model, trainer.device, trainer.env
+        A = trainer.action_dim
+        model.eval()
+
+        def reading(o, info):
+            return trainer.robot_state(o, (info or {}).get('finger', np.nan), (info or {}).get('finger_effort', np.nan))
+
+        obs, _ = env.reset()
+        move_to_random_start(env, trainer.config.get('hardware'))   # hardware.start_z_range; no-op without it
+        first_raw = env.render()
+        if first_raw is None:
+            raise RuntimeError('No image from the robot camera after reset')
+        obs, _, _, _, info = env.step(None)   # reports only: the reset gives no finger reading
+        first_frame = trainer._model_frame(first_raw, info)
+        first_state = reading(obs, info)
+        if first_state is None:
+            raise RuntimeError(f'No robot-state reading after reset (EE {np.asarray(obs).tolist()}, '
+                               f'finger {info.get("finger")}): the model needs fields {trainer.proprio_fields}')
+
+        with torch.no_grad():
+            h, z, _, _ = model.observe_first(first_frame[None].to(device), first_state[None].to(device), sample=False)
+        in_flight = torch.zeros(1, A, device=device)   # action running since the last frame
+        restart = False   # the next usable frame restarts the filter
+
+        trainer._init_cem_mu_sig()
+        mu, sigma = trainer.init_control.clone(), trainer.sigma.clone()
+        trainer.reset_goal_sequence()
+        trainer.select_rollout_goal(first_frame, obs, first_state)
+        goal_idx = []
+
+        saved_state = torch.zeros((max_steps, 3 + A + 1), device='cpu')
+        true_frames, recon_frames, pred_sequences = [], [], []
+        plan_obj_vals, cem_costs, env_rew, goal_mu = [], [], [], []
+        last_send = tick = None
+        periods, cem_times = [], []
+        n_pred = min(self.DREAMER_VIDEO_PRED, trainer.plan_horizon)
+
+        try:
+            for step_idx in tqdm(range(max_steps), desc="Hardware planner eval (Dreamer)"):
+                tic = time.time()
+                with torch.no_grad():
+                    # State the next action starts from: after the running action, before frame k is seen
+                    h_p, _, z_p, _ = model.img_step(h, z, in_flight, sample=False)
+                    mu, costs, sigma = trainer.plan(h_p, z_p, mu=mu, sigma=sigma)
+                cem_times.append(time.time() - tic)
+                act = mu[0].clone()
+                plan = mu.clone()
+                mu[:-1] = mu[1:].clone()
+                mu[-1] = trainer.init_control[0]
+                sigma[:-1] = sigma[1:].clone()
+                sigma[-1] = trainer.sigma_init
+
+                if tick is not None:
+                    time.sleep(max(0.0, tick + trainer.control_period - time.time()))
+                tick = time.time()
+                raw = env.render()
+                if raw is None:
+                    print(f"No image from the robot at step {step_idx}; stopping the arm, restarting the filter")
+                    env.step(np.zeros(A))
+                    last_send = tick = None
+                    in_flight.zero_()
+                    restart = True
+                    continue
+                obs, rew, _, _, info = env.step(act.cpu().numpy())
+                now = time.time()
+                if last_send is not None:
+                    periods.append(now - last_send)
+                last_send = now
+
+                frame = trainer._model_frame(raw, info)
+                state = reading(obs, info)
+                with torch.no_grad():
+                    if state is None:
+                        # Frame k can't be filtered: carry the state on the prior, restart at the next good frame
+                        print(f"No robot-state reading at step {step_idx} (failed TF read?); skipping the frame")
+                        h, z = h_p, z_p
+                        in_flight = act[None].clone()
+                        restart = True
+                        continue
+                    if restart:
+                        h, z, _, _ = model.observe_first(frame[None].to(device), state[None].to(device), sample=False)
+                        restart = False
+                    else:
+                        embed = model.encode(frame[None].to(device), state[None].to(device))
+                        h, z, _, _ = model.obs_step(h, z, in_flight, embed, sample=False)
+                    in_flight = act[None].clone()
+                    # Video: reconstruction of frame k and the prediction under the plan sent at it
+                    recon = model.decode(h, z)
+                    hs, zs, _, _ = model.imagine(h, z, plan[None, :n_pred], sample=False)
+                    preds = model.decode(hs[0], zs[0])
+                goal_idx.append(getattr(trainer, 'goal_idx', 0))
+                best = costs.max().item()
+                plan_obj_vals.append(best)
+                cem_costs.append(costs.detach().cpu())
+                saved_state[step_idx] = torch.as_tensor([*np.asarray(obs)[:3], *act.cpu().numpy(), best],
+                                                        dtype=torch.float32)
+                env_rew.append(rew)
+                true_frames.append(process_image(raw, self.dataset_name, downscale=False).permute(2, 0, 1))
+                recon_frames.append(recon.cpu())
+                pred_sequences.append([p[None].cpu() for p in preds])
+                goal_dist = self._goal_mu_distance(trainer, frame, state)
+                trainer._goal_progress(frame, obs, state)
+                if goal_dist is not None:
+                    goal_mu.append((goal_dist, self._goal_reach_distance(trainer, goal_dist)))
+        finally:
+            env.step(np.zeros(A))   # stop the arm
+
+        if cem_times:
+            print(f"CEM planning took {np.mean(cem_times):.3f}s per action on average "
+                  f"(control period {trainer.control_period:.3f}s)")
+        if periods:
+            print(f"Average control frequency (eval): {1. / np.mean(periods):.3f} Hz "
+                  f"(target {1. / trainer.control_period:.3f} Hz)")
+        return {
+            'true_frames': true_frames,
+            'true_extra_frames': [],
+            'recon_frames': recon_frames,
+            'pred_sequences': pred_sequences,
+            'plan_obj_vals': plan_obj_vals,
+            'cem_costs': cem_costs,
+            'obj_terms': [],
+            'env_rew': env_rew,
+            'saved_state': saved_state,
+            'goal_idx': goal_idx,
+            'goal_log': list(trainer.goal_log),
+            'goal_events': list(getattr(trainer, 'goal_events', [])),
+            'goal_mu': goal_mu,
+            'closed_loop_policy': 'hardware',
+            'teleop': False,
+            'pred_len': n_pred,
+        }
+
     @staticmethod
     def _latent_goal_threshold(trainer):
         """True when goals are reached by a latent-mean ratio (``goal_reached_by: mu_ratio | mu_progress | half_gap``)."""
@@ -560,10 +716,8 @@ class Evaluator():
         threshold is latent. Call before ``_goal_progress`` moves on to the next goal."""
         if not self._latent_goal_threshold(trainer):
             return None
-        c = None if cond is None else torch.as_tensor(cond, dtype=torch.float32, device=trainer.device)[None, None]
-        with torch.no_grad():
-            mu, _, _ = trainer.model.encode_posterior(frame[None, None].to(trainer.device), cond=c)
-        return torch.linalg.norm(trainer.mu_goal.float() - mu[:, -1].float()).item()
+        mu, _ = trainer._frame_posterior(frame, cond)
+        return torch.linalg.norm(trainer.mu_goal.float() - mu).item()
 
     @staticmethod
     def _goal_reach_distance(trainer, dist):
@@ -712,7 +866,7 @@ class Evaluator():
         q75 = torch.quantile(data, 0.75, dim=1)
         return med.cpu().numpy(), q25.cpu().numpy(), q75.cpu().numpy()
 
-    GOAL_SERIES = ('Goal KL', 'Goal pixel MSE')
+    GOAL_SERIES = ('Goal KL', 'Goal pixel MSE', 'Goal-space distance')
     GOAL_MU_LABEL = 'Goal μ distance'
 
     def _objective_series(self, trainer, data):
@@ -770,7 +924,8 @@ class Evaluator():
         goal = (obj_fun in ('goal', 'goal_mse')
                 or (getattr(trainer, 'goal_image', None) is not None
                     and obj_fun not in getattr(trainer, 'MIXED_OBJECTIVES', {})))
-        label = 'Goal pixel MSE' if obj_fun == 'goal_mse' else 'Goal KL'
+        label = ('Goal pixel MSE' if obj_fun == 'goal_mse' else
+                 'Goal-space distance' if getattr(trainer.model, 'is_dreamer', False) else 'Goal KL')
         return [(label if goal else 'Planner objective',
                  *self._objective_stats(data['cem_costs'], goal))]
 
@@ -851,7 +1006,8 @@ class Evaluator():
         if data.get('teleop'):
             prefix = 'teleop_objective'
         else:
-            prefix = ('goal_objective' if [s[0] for s in series] in (['Goal KL'], [self.GOAL_MU_LABEL])
+            prefix = ('goal_objective' if [s[0] for s in series] in (['Goal KL'], ['Goal-space distance'],
+                                                                     [self.GOAL_MU_LABEL])
                       else 'planner_objective')
         self.plot_planner_objective(series, run_path, epoch=trainer.curr_epoch,
                                     prefix=prefix, title=title, goal_events=goal_events, n_goals=n_goals)

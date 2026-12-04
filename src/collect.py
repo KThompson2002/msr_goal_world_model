@@ -26,7 +26,8 @@ Sources (where the actions come from):
   episode; ``--start-set`` picks the first set.
 - ``random`` -- uniform random actions.
 
-Every episode homes the arm first, then (unless ``--auto``) waits at a prompt
+Every episode homes the arm first (then moves to a random height with
+``hardware.start_z_range``), then (unless ``--auto``) waits at a prompt
 so the scene can be rearranged, and afterwards asks whether to keep it.
 Pressing Enter in the collect terminal while recording ends the episode early
 (``--steps`` / the scan plan length is then only the upper limit). The
@@ -53,7 +54,7 @@ from src.data_gen.scan_plan import (
     set_theta_deg,
 )
 from src.episode_store import EpisodeLibrary
-from src.remote_env import control_period, make_hardware_env, uses_ros
+from src.remote_env import control_period, make_hardware_env, move_to_random_start, start_z_range, uses_ros
 
 PROJECT_ROOT = Path(__file__).parent.parent
 CONFIG_PATH = PROJECT_ROOT / "config"
@@ -223,6 +224,7 @@ def main():
         rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     env = make_hardware_env(hw_cfg)
     try:
+        start_z_range(hw_cfg, env)   # a bad range fails here, not after homing
         action_dim = int(env.action_space.low.shape[0])
         frame = env.render(native=True)
         if frame is None:
@@ -236,6 +238,7 @@ def main():
         saved = 0
         for ep in range(num_episodes):
             env.reset()   # home (reopens the gripper)
+            move_to_random_start(env, hw_cfg)   # hardware.start_z_range; no-op without it
             meta = {'notes': args.notes} if args.notes else {}
             if not args.auto:
                 cmd = ask(f'\n[{ep + 1}/{num_episodes}] Arrange the scene. '

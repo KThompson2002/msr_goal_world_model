@@ -11,10 +11,11 @@ libraries and the Stretch. What differs from the window-model hardware trainers:
   100), fp32 (no autocast).
 - **Robot state** (``trans.proprio_obs_fields``): each frame's measured state is an observation of the model.
 
-Only offline training (``closed_loop.policy: hardware_offline``) is ported so far. The robot trainer (filtering the
-live episode, CEM from the filtered state, goals in the history-free goal space) and the robot eval rollout come
-next.
-
+- **Offline** (``closed_loop.policy: hardware_offline``, :class:`DreamerHardwareOfflineTrainer`), with or without
+  ``closed_loop.replay_log`` (playback of an online run's ``state_log.pt``).
+- **Robot eval** (``closed_loop.policy: hardware`` with ``train.eval_only``, :class:`DreamerHardwareTrainer`):
+  goal-directed CEM from the filtered state; the rollout itself is ``Evaluator._collect_dreamer_hardware_rollout``.
+  Online training on the robot is not ported yet. 
 Author: Kyle Thompson
 """
 from pathlib import Path
@@ -26,8 +27,13 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
+from src.dataset import cat_sequences, step_sequence
+from src.preprocess import data_cfg_with_defaults, preprocess_np
+from src.remote_env import control_period
 from src.replay_buffer import SequenceReplayBuffer
-from src.trainer import BaseTrainer
+from src.state_log import split_segments
+from src.trainer import PROJECT_ROOT, BaseTrainer, ClosedLoopHardwareTrainer
+from src.utils import cond_state
 
 
 class DreamerHardwareOfflineTrainer(BaseTrainer):
@@ -43,6 +49,7 @@ class DreamerHardwareOfflineTrainer(BaseTrainer):
         if not hasattr(dataset, 'episode_sequences'):
             raise ValueError('the Dreamer trainers need an episode-library dataset (data: block)')
         BaseTrainer.__init__(self, dataset, model, config, device)   # split, optimizer, loss, plotter
+        self.library = dataset      # BaseTrainer replaces self.dataset with its train subset
         self.env = None             # main.py skips the robot visualization without an env
         self.uses_ros = False
         self.stop_requested = False
@@ -54,29 +61,143 @@ class DreamerHardwareOfflineTrainer(BaseTrainer):
         self.context = int(train_cfg.get('context', 5))     # filtered steps before the open-loop prediction plot
         self.proprio_fields = list(getattr(model, 'proprio_fields', []))
 
-        frames, acts, first, prop = dataset.episode_sequences('train', self.proprio_fields)
-        self.replay_buffer = SequenceReplayBuffer(frames.shape[1:], model.control_size, len(frames), device,
-                                                  proprio_size=len(self.proprio_fields))
-        self.replay_buffer.add_many(frames, acts, first, prop)
-        print(f'Sequence buffer holds all {len(frames)} training steps ({int(first.sum())} episode starts); '
-              f'{self.batch_size} x {self.seq_len}-step sequences per update')
-        if len(frames) < self.seq_len:
-            raise ValueError(f'train.seq_len {self.seq_len} is longer than the {len(frames)} training steps')
+        self.replay_log = self.closed_cfg.get('replay_log')
+        if self.replay_log:
+            self._init_replay(config, dataset, device)
+        else:
+            frames, acts, first, prop = dataset.episode_sequences('train', self.proprio_fields)
+            self.replay_buffer = SequenceReplayBuffer(frames.shape[1:], model.control_size, len(frames), device,
+                                                      proprio_size=len(self.proprio_fields))
+            self.replay_buffer.add_many(frames, acts, first, prop)
+            print(f'Sequence buffer holds all {len(frames)} training steps ({int(first.sum())} episode starts); '
+                  f'{self.batch_size} x {self.seq_len}-step sequences per update')
+        if len(self.replay_buffer) < self.seq_len:
+            raise ValueError(f'train.seq_len {self.seq_len} is longer than the {len(self.replay_buffer)} '
+                             f'steps in the buffer')
 
         # Held-out sequences: fixed windows of the test episodes (none without test episodes)
         self.test_history = {}   # loss term -> [(epoch, value)]
         self.test_batch = None
         if dataset.test_episodes:
             tf, ta, tfirst, tp = dataset.episode_sequences('test', self.proprio_fields)
+            tfirst = tfirst.clone()
             starts = torch.nonzero(tfirst).flatten().tolist() + [len(tf)]
-            wins = [(s, s + self.seq_len) for s, e in zip(starts[:-1], starts[1:]) if e - s >= self.seq_len]
+            L = self.seq_len
+            wins = [(a, a + L) for s, e in zip(starts[:-1], starts[1:]) for a in range(s, e - L + 1, L)]
             if wins:
                 sl = lambda x: torch.stack([x[a:b] for a, b in wins])
-                self.test_batch = (sl(tf).float() / 255.0, sl(ta), sl(tfirst),
+                first_w = sl(tfirst)
+                first_w[:, 0] = True   # every window starts from the zero state
+                self.test_batch = (sl(tf).float() / 255.0, sl(ta), first_w,
                                    sl(tp) if tp is not None else None)
-                print(f'Held-out: {len(wins)} test sequences of {self.seq_len} steps')
+                print(f'Held-out: {len(wins)} test sequences of {self.seq_len} steps '
+                      f'({len(starts) - 1} test episodes, tiled)')
             else:
                 print(f'Held-out: no test episode has {self.seq_len} steps; no test loss')
+
+    # ---- closed_loop.replay_log: playback of an online run -------------------------------------------------------
+    def _init_replay(self, config, dataset, device):
+        """
+        Replay an online run's buffer schedule from its ``state_log.pt`` (as ``HardwareOfflineTrainer`` does for
+        the window model): a FIFO sequence buffer of ``closed_loop.buffer_capacity`` *steps*, seeded with the
+        training episodes of ``data.libraries``; each epoch adds the ``demo_every`` demo (as online: before
+        training, from epoch 1 when the library seeded the buffer), trains, then adds the rollout(s) logged at
+        that epoch. Use the online run's data / closed_loop settings. Each logged rollout segment
+        (:func:`src.state_log.split_segments`) is one episode: frames preprocessed like the library frames,
+        previous actions within the segment, robot state from the logged EE position, finger and effort.
+        """
+        path = Path(self.replay_log)
+        path = path if path.is_absolute() else PROJECT_ROOT / path
+        self.log = torch.load(path, weights_only=False, mmap=True)   # mmap: raw frames can be many GB
+        self.data_cfg = data_cfg_with_defaults(config['data'])
+        if self.log['action'].shape[1] < self.model.control_size:
+            raise ValueError(f"replay_log records {self.log['action'].shape[1]}D actions, "
+                             f"trans.control_size is {self.model.control_size}")
+        if self.data_cfg['crop'] is not None:
+            raise ValueError('closed_loop.replay_log: data.crop is in native pixels, but the log holds the '
+                             'already-resized render() frames')
+        need = [f for f in self.proprio_fields if f >= 3]
+        if 3 in need and 'finger' not in self.log:
+            raise ValueError('replay_log has no finger readings, but trans.proprio_obs_fields uses field 3')
+        if 4 in need and 'finger_effort' not in self.log:
+            raise ValueError('replay_log has no finger_effort, but trans.proprio_obs_fields uses field 4 (effort)')
+        period = control_period(config.get('hardware'))
+        self.replay_epochs = {}   # logged epoch -> its (start, end) segments, in log order
+        for start, end in split_segments(self.log, period):
+            self.replay_epochs.setdefault(int(self.log['epoch'][start]), []).append((start, end))
+
+        library = dataset.episode_sequences('train', self.proprio_fields)
+        capacity = int(self.closed_cfg['buffer_capacity'])
+        self.replay_buffer = SequenceReplayBuffer(library[0].shape[1:], self.model.control_size, capacity, device,
+                                                  proprio_size=len(self.proprio_fields))
+        if self.closed_cfg.get('epochs_warmup', 3) < 0:
+            self._add_replay(-1)   # the online run seeded with random robot rollouts instead
+        else:
+            self._add_steps(library, 'library')
+        self.library_in_buffer = len(self.replay_buffer) > 0 and -1 not in self.replay_epochs
+
+        # Demos: the training episodes whose source is in demo_sources, cycled in order
+        self.demo_every = int(self.closed_cfg.get('demo_every', 0))
+        self._demo_next = 0
+        sources = self.closed_cfg.get('demo_sources', ['teleop'])
+        self.demo_episodes = [e for e, ep in enumerate(dataset.episodes)
+                              if e not in dataset.test_episodes and ep['source'] in sources]
+        if self.demo_every > 0 and not self.demo_episodes:
+            raise ValueError(f'closed_loop.demo_every is {self.demo_every} but data.libraries has no training '
+                             f'episodes with source in {sources}')
+        epochs = sorted(e for e in self.replay_epochs if e >= 0)
+        print(f"Replay of {path}: {len(self.log['phase'])} frames in "
+              f"{sum(map(len, self.replay_epochs.values()))} segments over epochs "
+              f"{epochs[0] if epochs else '-'}-{epochs[-1] if epochs else '-'}; sequence buffer "
+              f"{len(self.replay_buffer)}/{capacity} steps after seeding"
+              + (f'; a demo of {len(self.demo_episodes)} every {self.demo_every} epochs' if self.demo_every else ''))
+        if epochs and self.num_epochs > epochs[-1] + 1:
+            print(f"Replay: epochs {epochs[-1] + 1}-{self.num_epochs - 1} have no logged rollouts "
+                  f"and train on the buffer as it stands")
+
+    def _add_steps(self, seq, what):
+        """Add a ``(frames, prev_actions, is_first, proprio)`` sequence to the FIFO, oldest steps first out."""
+        frames, acts, first, prop = seq
+        cap = self.replay_buffer.capacity
+        if len(frames) > cap:
+            print(f'Replay: {what} has {len(frames)} steps, more than the buffer ({cap}); keeping the newest')
+            frames, acts, first, prop = (None if x is None else x[-cap:] for x in (frames, acts, first, prop))
+            first = first.clone()
+            first[0] = True
+            acts = acts.clone()
+            acts[0] = 0.0
+        self.replay_buffer.add_many(frames, acts, first, prop)
+        return len(frames)
+
+    def _log_segment(self, start, end):
+        """One logged rollout segment -> a :func:`step_sequence` (with its dropped-frame count)."""
+        frames = np.stack([preprocess_np(f, self.data_cfg) for f in self.log['images'][start:end].numpy()])
+        actions = self.log['action'][start:end, :self.model.control_size].float()
+        effort = self.log['finger_effort'][start:end].numpy() if 'finger_effort' in self.log else np.nan
+        finger = self.log['finger'][start:end].numpy() if 'finger' in self.log else np.full(end - start, np.nan)
+        state = cond_state(list(range(5)), self.log['ee_pos'][start:end].numpy(), finger, effort)
+        return step_sequence(frames, actions, state, self.proprio_fields)
+
+    def _add_replay(self, epoch):
+        """Add the rollout segments logged at ``epoch``, in log order; returns the number of steps added."""
+        parts, dropped = [], 0
+        for start, end in self.replay_epochs.get(epoch, []):
+            *seq, d = self._log_segment(start, end)
+            dropped += d
+            if len(seq[0]):
+                parts.append(seq)
+        if dropped:
+            print(f'Replay epoch {epoch}: dropped {dropped} frames with a failed robot-state read')
+        return self._add_steps(cat_sequences(parts), f'epoch {epoch}') if parts else 0
+
+    def _add_demo(self, epoch):
+        """The next demo episode into the buffer (as ``ClosedLoopHardwareTrainer._add_demo``)."""
+        e = self.demo_episodes[self._demo_next % len(self.demo_episodes)]
+        n = self._add_steps(self.library.episode_sequences(proprio_fields=self.proprio_fields, episodes=[e]),
+                            f'demo episode {e}')
+        print(f"Epoch {epoch}: added demo {self._demo_next % len(self.demo_episodes) + 1}/"
+              f"{len(self.demo_episodes)} ({n} steps) to the sequence buffer")
+        self._demo_next += 1
 
     def _to_device(self, batch):
         return tuple(None if x is None else x.to(self.device) for x in batch)
@@ -155,8 +276,14 @@ class DreamerHardwareOfflineTrainer(BaseTrainer):
             pbar = tqdm(range(self.start_epoch, self.num_epochs), desc='Training (Dreamer, offline)')
             for epoch in pbar:
                 self.curr_epoch = epoch
+                if self.replay_log and (self.demo_every > 0 and epoch % self.demo_every == 0
+                                        and (epoch > 0 or not self.library_in_buffer)):
+                    self._add_demo(epoch)   # same order as online: demo, train, then this epoch's rollouts
                 loss = self.train(epoch)
                 postfix = {'Loss': f'{loss:.1f}'}
+                if self.replay_log:
+                    postfix['Added'] = self._add_replay(epoch)
+                    postfix['Buffer'] = len(self.replay_buffer)
                 test = self.test_terms(epoch)
                 if test is not None:
                     for k, v in test.items():
@@ -191,7 +318,150 @@ class DreamerHardwareOfflineTrainer(BaseTrainer):
         plt.close(fig)
 
     def _checkpoint_extra(self):
-        return {'test_history': self.test_history}   # the buffer is rebuilt from the library at startup
+        extra = {'test_history': self.test_history}
+        if self.replay_log:   # the buffer's contents depend on the epochs replayed so far
+            extra.update(replay_buffer=self.replay_buffer.state_dict(), demo_next=self._demo_next)
+        return extra   # without replay the buffer is rebuilt from the library at startup
 
     def _restore_extra(self, state):
         self.test_history = state.get('test_history') or {}
+        if self.replay_log:
+            if 'replay_buffer' not in state:
+                raise ValueError('closed_loop.replay_log: this checkpoint has no sequence buffer '
+                                 '(saved without replay); resume it without replay_log')
+            self.replay_buffer.load_state_dict(state['replay_buffer'])
+            self._demo_next = state.get('demo_next', 0)
+
+
+class DreamerHardwareTrainer(ClosedLoopHardwareTrainer):
+    """
+    Robot eval of the Dreamer-style model (``closed_loop.policy: hardware``, ``train.eval_only: True``).
+
+    Reuses :class:`ClosedLoopHardwareTrainer` for the env, goals (single, sequence, collection with
+    ``goal_select``), goal-reached tests, ``eval_goal_path`` and the eval videos; only what touches the model differs:
+
+    - **State**: the eval rollout (``Evaluator._collect_dreamer_hardware_rollout``) filters the live episode: after
+      each frame, ``obs_step`` with the action that led to it and the frame's robot state; reset at the rollout start
+      and after a dropped frame.
+    - **Planning** (:meth:`plan`): CEM over ``plan_horizon`` actions, same settings and warm start as the window
+      model. Each candidate is imagined from the state predicted after the action still running, and scored by
+      ``closed_loop.objective: goal``: minus the distance from the goal head's readout of each imagined state to the
+      goal's embedding, reduced over the horizon by ``closed_loop.goal_reduce`` (``mean`` default | ``min`` |
+      ``last``; ``goal_next_step: True`` scores the first step only).
+    - **Goal space**: goals, the latent reached tests (``kl``, ``mu_ratio``, ``mu_progress``, ``half_gap``) and goal
+      selection compare history-free goal embeddings ``g(o, s)`` (``DreamerRSSM.goal_embed_stats``) of the frame
+      and its robot state (``trans.proprio_obs_fields``), so goals need those readings (``.npz`` goals from
+      src/make_goal.py; ``finger`` for field 3, ``finger_effort`` for field 4).
+    """
+    GOAL_REDUCE = ('mean', 'min', 'last')
+
+    def __init__(self, dataset, model, config, device):
+        closed = config.get('closed_loop', {})
+        if not config['train'].get('eval_only', False):
+            raise NotImplementedError('Dreamer model on the robot: only the eval is ported (train.eval_only: True); '
+                                      'train offline with closed_loop.policy: hardware_offline')
+        objective = closed.get('eval_objective', 'goal') if closed.get('eval_goal_path') else closed.get('objective')
+        if objective != 'goal':
+            raise NotImplementedError(f"Dreamer model on the robot: closed_loop.objective must be goal for now "
+                                      f"(got {objective!r})")
+        if closed.get('eval_teleop', False):
+            raise NotImplementedError('Dreamer model on the robot: closed_loop.eval_teleop is not ported yet')
+        self.goal_reduce = closed.get('goal_reduce', 'mean')
+        if self.goal_reduce not in self.GOAL_REDUCE:
+            raise ValueError(f"closed_loop.goal_reduce must be {' | '.join(self.GOAL_REDUCE)}, got {self.goal_reduce!r}")
+        super().__init__(dataset, model, config, device)
+        if not config['train'].get('eval', True):
+            raise ValueError('the robot eval needs train.eval: True (it builds the evaluator)')
+        print(f"Dreamer robot eval: CEM {self.num_action_samples} samples x {self.cem_iters} iters over "
+              f"{self.plan_horizon} steps, goal distance ({self.goal_reduce}"
+              f"{', first step only' if self.goal_next_step else ''}); robot state fields {self.proprio_fields}")
+
+    @property
+    def proprio_fields(self):
+        return list(self.model.proprio_fields)
+
+    # ---- robot state ---------------------------------------------------------------------------------------------
+    def robot_state(self, obs, finger=np.nan, effort=np.nan):
+        """The model's robot state ``[P]`` (raw units) from the env's EE position and gripper readings; None when
+        the reading failed (all-zero EE position, or a NaN field the model uses)."""
+        s = cond_state(self.proprio_fields, obs, np.nan if finger is None else finger, effort).float()
+        if not np.any(np.asarray(obs, dtype=np.float32)) or not torch.isfinite(s).all():
+            return None
+        return s
+
+    # ---- goals in the history-free goal space ------------------------------------------------------------------
+    def _read_goal(self, goal_file):
+        goal = super()._read_goal(goal_file)   # cond_fields is empty: check the robot state fields here
+        if goal['ee_pos'] is None:
+            raise ValueError(f'goal {goal_file.name}: the Dreamer model embeds goals with their robot state; '
+                             f'use .npz goals with their EE position (src/make_goal.py)')
+        if 3 in self.proprio_fields and (goal['finger'] is None or not np.isfinite(goal['finger'])):
+            raise ValueError(f'goal {goal_file.name} has no finger reading, but trans.proprio_obs_fields uses the '
+                             f'finger; re-make it with src/make_goal.py')
+        if 4 in self.proprio_fields and not np.isfinite(goal['effort']):
+            raise ValueError(f'goal {goal_file.name} has no finger effort reading, but trans.proprio_obs_fields '
+                             f'uses the effort; re-make it with src/make_goal.py')
+        return goal
+
+    @torch.no_grad()
+    def _frame_posterior(self, frame, cond=None):
+        """Goal embedding ``(mu, log_var)`` ``[1, S]`` of a frame ``[3, h, w]``; ``cond`` is its robot state ``[P]``
+        (:meth:`robot_state`)."""
+        if self.proprio_fields and cond is None:
+            raise ValueError('the Dreamer model embeds a frame with its robot state: pass it as cond')
+        prop = None if cond is None else torch.as_tensor(cond, dtype=torch.float32, device=self.device)[None]
+        mu, log_var = self.model.goal_embed_stats(frame[None].to(self.device), prop)
+        return mu.float(), log_var.float()
+
+    def _goal_posterior(self, goal):
+        return self._frame_posterior(goal['image'], self.robot_state(goal['ee_pos'], goal['finger'], goal['effort']))
+
+    def _encode_goal(self, c_t):
+        """Goal embedding of the current goal (``mu_goal``, ``log_var_goal`` ``[1, S]``)."""
+        self.mu_goal, self.log_var_goal = self._goal_posterior(self.goal_sequence[self.goal_idx])
+
+    # ---- planning ----------------------------------------------------------------------------------------------
+    def _action_bounds(self):
+        low = torch.as_tensor(self.env.action_space.low, device=self.device, dtype=torch.float32)
+        high = torch.as_tensor(self.env.action_space.high, device=self.device, dtype=torch.float32)
+        return low, high
+
+    @torch.no_grad()
+    def score(self, h, z, actions):
+        """Objective of candidate action sequences ``[B, T, A]`` from state ``(h, z)`` ``[1, ...]``: minus the
+        goal-space distance of the imagined steps (higher is better, as CEM keeps the top)."""
+        B = actions.shape[0]
+        hs, _, mus, _ = self.model.imagine(h.expand(B, -1), z.expand(B, -1), actions, sample=False)
+        dist = torch.linalg.norm(self.model.goal_pred(hs, mus) - self.mu_goal[:, None], dim=-1)   # [B, T]
+        if self.goal_next_step or self.goal_reduce == 'last':
+            d = dist[:, 0] if self.goal_next_step else dist[:, -1]
+        elif self.goal_reduce == 'min':
+            d = dist.min(dim=1).values
+        else:
+            d = dist.mean(dim=1)
+        return -d
+
+    @torch.no_grad()
+    def plan(self, h, z, mu=None, sigma=None):
+        """CEM from state ``(h, z)`` ``[1, ...]`` (the state the first planned action will start from), warm-started
+        from ``(mu, sigma)`` ``[plan_horizon, A]``, with the window model's settings (samples, iters, elite_frac,
+        alpha smoothing, sigma_min). Returns ``(mu, costs of the last iteration's samples, sigma)``."""
+        mu = self.init_control.clone() if mu is None else mu
+        sigma = self.sigma.clone() if sigma is None else sigma
+        low, high = self._action_bounds()
+        n_elite = max(1, int(self.elite_frac * self.num_action_samples))
+        for _ in range(self.cem_iters):
+            samples = torch.normal(mu.expand(self.num_action_samples, -1, -1),
+                                   sigma.expand(self.num_action_samples, -1, -1)).clamp(low, high)
+            costs = self.score(h, z, samples)
+            elites = samples[costs.argsort()[-n_elite:]]
+            mu = (self.alpha * mu + (1 - self.alpha) * elites.mean(dim=0)).clamp(low, high)
+            sigma = torch.nan_to_num(self.alpha * sigma + (1 - self.alpha) * elites.std(dim=0, unbiased=False),
+                                     nan=self.sigma_min).clamp(min=self.sigma_min)
+        return mu, costs, sigma
+
+    def _select_information_action(self, *args, **kwargs):
+        raise NotImplementedError('the Dreamer model plans from its filtered state: use DreamerHardwareTrainer.plan')
+
+    def learn(self):
+        raise NotImplementedError('Dreamer model on the robot: only the eval is ported (train.eval_only: True)')
