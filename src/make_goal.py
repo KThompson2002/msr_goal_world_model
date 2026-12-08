@@ -120,7 +120,7 @@ def from_live(config_name, local, home, start_z=None):
             env.reset()
             if start_z is not None:
                 move_to_height(env, start_z)
-        env.set_mode('teleop')
+        env.set_mode('teleop_free')   # no step loop here: the keyboard drives directly
         if ask('Drive the arm to the goal pose with the keyboard teleop. '
                'Enter: capture | q: quit > ').lower() == 'q':
             raise SystemExit('Quit without saving.')
@@ -151,7 +151,7 @@ def stream_live(config_name, local, home, every, count, out_dir, start_z=None):
             env.reset()
             if start_z is not None:
                 move_to_height(env, start_z)
-        env.set_mode('teleop')
+        env.set_mode('teleop_free')   # no step loop here: the keyboard drives directly
         print(f'Drive with the keyboard teleop; a goal is saved every {every:g} s from the first '
               f'key press{f" ({count} goals)" if count else ""}. Ctrl-C stops.')
         while not env.wait_for_teleop(10.0):

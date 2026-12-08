@@ -19,6 +19,7 @@ libraries and the Stretch. What differs from the window-model hardware trainers:
 
 Author: Kyle Thompson
 """
+import json
 import time
 from pathlib import Path
 
@@ -376,6 +377,8 @@ class DreamerHardwareTrainer(DreamerSequenceMixin, ClosedLoopHardwareTrainer):
     """
     GOAL_REDUCE = ('mean', 'min', 'last')
     OBJECTIVES = ('goal', 'informative', 'pixel')
+    REPLAY_FILE = 'actions.json'    # a goal sequence's demo actions (src/make_goal.py, collect --goal-every)
+    supports_action_replay = True   # closed_loop.eval_objective: action_replay (replay_plan)
 
     def __init__(self, dataset, model, config, device):
         closed = config.get('closed_loop', {})
@@ -383,8 +386,9 @@ class DreamerHardwareTrainer(DreamerSequenceMixin, ClosedLoopHardwareTrainer):
         if closed.get('objective') not in self.OBJECTIVES:
             raise NotImplementedError(f"Dreamer model on the robot: closed_loop.objective must be "
                                       f"{' | '.join(self.OBJECTIVES)} (got {closed.get('objective')!r})")
-        if closed.get('eval_goal_path') and closed.get('eval_objective', 'goal') != 'goal':
-            raise NotImplementedError('Dreamer model on the robot: closed_loop.eval_objective must be goal')
+        if closed.get('eval_goal_path') and closed.get('eval_objective', 'goal') not in ('goal', 'action_replay'):
+            raise NotImplementedError('Dreamer model on the robot: closed_loop.eval_objective must be goal | '
+                                      'action_replay')
         if not self.eval_only and int(closed.get('epochs_warmup', 3)) < 0:
             raise NotImplementedError('Dreamer model on the robot: the buffer is seeded by data.libraries; '
                                       'set closed_loop.epochs_warmup >= 0')
@@ -415,6 +419,14 @@ class DreamerHardwareTrainer(DreamerSequenceMixin, ClosedLoopHardwareTrainer):
                   f'{self.batch_size} x {self.seq_len}-step sequences per update')
             if n < self.seq_len:
                 raise ValueError(f'train.seq_len {self.seq_len} is longer than the {n} steps in the buffer')
+        self._replay_cache = {}   # goal sequence dir -> its demo actions [T, A] (replay_actions)
+        if self.eval_objective == 'action_replay' and self.eval_goal_path:
+            with self.eval_goals():   # every candidate needs its actions: fail now, not at the first eval
+                seqs = (self._goal_candidates(self.goal_collection) if self.goal_collection is not None
+                        else [self.goal_sequence_path])
+                lengths = [len(self.replay_actions(s)) for s in seqs]
+            print(f'[replay] eval: open-loop replay of the demo actions of the selected goal sequence in '
+                  f'{self.eval_goal_path} ({len(seqs)} demos, {min(lengths)}-{max(lengths)} actions)')
         print(f"Dreamer on the robot, {self.obj_fun} objective: CEM {self.num_action_samples} samples x {self.cem_iters} iters over "
               f"{self.plan_horizon} steps, discount {self.cem_gamma}, goal distance ({self.goal_reduce}"
               f"{', first step only' if self.goal_next_step else ''}); robot state fields {self.proprio_fields}")
@@ -530,6 +542,38 @@ class DreamerHardwareTrainer(DreamerSequenceMixin, ClosedLoopHardwareTrainer):
             return e.mean(dim=1)
         weights = self.cem_gamma ** torch.arange(T, device=e.device, dtype=e.dtype)
         return (e * weights).sum(dim=1) / T
+
+    # ---- eval_objective: action_replay ---------------------------------------------------------------------------
+    def replay_actions(self, seq=None):
+        """Demo actions ``[T, A]`` (device tensor, clipped to the action bounds) of goal sequence ``seq`` (default:
+        the one the eval selected), from its ``actions.json``."""
+        seq = Path(self.goal_sequence_path if seq is None else seq)
+        if seq not in self._replay_cache:
+            path = seq / self.REPLAY_FILE
+            if not path.exists():
+                raise FileNotFoundError(f'eval_objective action_replay: no {path} (make the goals with '
+                                        f'src.collect --goal-every, which saves the demo actions)')
+            with open(path) as f:
+                demo = json.load(f)
+            act = np.asarray(demo['action'], dtype=np.float32).reshape(len(demo['action']), -1)
+            if act.shape[1] != self.action_dim:
+                raise ValueError(f'{path}: {act.shape[1]}-D actions, but the robot takes {self.action_dim}')
+            period = (demo.get('recording') or {}).get('control_period')
+            if period is not None and abs(float(period) - self.control_period) > 1e-3:
+                print(f'[replay] warning: {path} was recorded at {float(period):.3f} s per action, the eval runs at '
+                      f'{self.control_period:.3f} s: the replay plays it {float(period) / self.control_period:.2f}x '
+                      f'as fast')
+            low, high = self._action_bounds()
+            self._replay_cache[seq] = torch.as_tensor(act, device=self.device).clamp(low, high)
+        return self._replay_cache[seq]
+
+    def replay_plan(self, k, n):
+        """Demo actions ``k .. k + n - 1`` ``[n, A]`` of the selected sequence; zeros (stop) past its end."""
+        act = self.replay_actions()
+        out = torch.zeros(n, act.shape[1], device=act.device)
+        part = act[k:k + n]
+        out[:len(part)] = part
+        return out
 
     @torch.no_grad()
     def plan(self, h, z, mu=None, sigma=None):

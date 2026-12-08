@@ -46,9 +46,14 @@ remapped to ``teleop_topic``::
         --ros-args -r /velocity_pub/vel_command:=/teleop/vel_command
 
 In ``'policy'`` mode teleop messages are ignored. In ``'teleop'`` mode each
-teleop message is relayed (in-plane velocity and gripper; other axes dropped),
-expiring after ``teleop_hold`` s like ee_velocity's watchdog, and ``step``
-ignores its action. :meth:`take_applied` returns the time-averaged command
+keyboard message only updates the latest key command (in-plane velocity and
+gripper; other axes dropped; it expires after ``teleop_hold`` s), and each
+``step`` (its action is ignored) sends that command exactly like a policy
+action: switched right after the frame, published at once, held until the next
+``step``. So teleop data has the same timing, message stream and action values
+(+-``max_speed`` or 0) as a model rollout, and a recorded demo replays exactly.
+``'teleop_free'`` relays each keyboard message as it arrives instead (driving
+without a step loop, e.g. goal capture; not for recording actions). :meth:`take_applied` returns the time-averaged command
 published since its last call, i.e. the action for the period just finished.
 
 Extra cameras: ``extra_cameras`` maps names to ROS image topics, e.g.
@@ -187,7 +192,8 @@ class StretchHardwareEnv(Node):
             open while waiting for the finger to stop moving (it normally stops
             well before; reaching this logs a warning).
         teleop_topic: Topic the remapped keyboard teleop publishes on.
-        teleop_hold: Seconds a teleop command stays in effect without a new message.
+        teleop_hold: Seconds a keyboard command stays current without a new message (keep it >= the
+            control period, or a key tap between two steps can be missed).
         extra_cameras: ``{name: ROS image topic}`` of cameras whose frames are
             taken with each ``render`` and returned by the next ``step`` (see
             the module docstring). Names: lowercase letters, digits, ``_``.
@@ -196,7 +202,7 @@ class StretchHardwareEnv(Node):
             0.1 s: a frame from the robot has a WiFi hop and the D405 runs at 15 fps.
     """
     AXES = {'yz': ('y', 'z'), 'xy': ('x', 'y'), 'y': ('y',), 'z': ('z',)}
-    MODES = ('policy', 'teleop')
+    MODES = ('policy', 'teleop', 'teleop_free')
     GRIPPER_MODES = ('latch', 'velocity')
     # Velocity-mode reset: the gripper counts as open once the finger reading
     # (rad) hasn't risen by more than GRIP_STALL_EPS for GRIP_STALL_S seconds
@@ -255,6 +261,13 @@ class StretchHardwareEnv(Node):
         self._finger = np.nan               # measured finger joint position
         self._finger_effort = np.nan        # measured gripper effort (~% max current, negative closing)
         self._teleop_started = threading.Event()
+        # 'teleop': latest keyboard command (in-plane velocity, gripper message value, arrival time) and, in latch
+        # mode, a gripper request since the last step; sent by the next step()
+        self._key_vel = np.zeros(self.n_axes, dtype=np.float32)
+        self._key_grip = 0
+        self._key_time = -np.inf
+        self._key_grip_req = 0
+        self._step_action = None            # 'teleop': the action the last step sent (take_applied returns it)
         # Time integral of the published velocity (and velocity-mode gripper
         # direction, scaled to max_speed), for take_applied()
         self._pub_vel = np.zeros(self.n_axes + (1 if self.grip_velocity else 0), dtype=np.float32)
@@ -368,11 +381,12 @@ class StretchHardwareEnv(Node):
             if not self._publishing:
                 self._pub_vel = np.zeros_like(self._pub_vel)
                 return
-            hold = self.teleop_hold if self._mode == 'teleop' else self.max_hold
+            hold = self.teleop_hold if self._mode == 'teleop_free' else self.max_hold
             if (np.any(self._cmd != 0.0) or self._grip_cmd != 0.0) and now - self._cmd_time > hold:
                 self._cmd = np.zeros(self.n_axes, dtype=np.float32)
                 self._set_grip_dir(0)
-                if self._mode == 'policy':
+                self._step_action = None   # the step's action no longer ran its whole period
+                if self._mode != 'teleop_free':
                     self.get_logger().warning(f'No new action within max_hold={self.max_hold}s; stopping')
             msg = RelativeMove()
             for axis, v in zip(self.axes, self._cmd):
@@ -438,18 +452,26 @@ class StretchHardwareEnv(Node):
 
     def _teleop_cb(self, msg):
         with self._lock:
-            if self._mode != 'teleop':
+            if self._mode not in ('teleop', 'teleop_free'):
                 return
             vel = np.clip([getattr(msg, 'd' + axis) for axis in self.axes],
                           -self.max_speed, self.max_speed)
+            if np.any(vel != 0.0) or msg.gripper != RelativeMove.GRIPPER_HOLD:
+                self._teleop_started.set()
+            if self._mode == 'teleop':
+                # Only remembered: the next step() sends it, like a policy action
+                self._key_vel = np.asarray(vel, dtype=np.float32)
+                self._key_grip = int(msg.gripper)
+                self._key_time = time.monotonic()
+                if msg.gripper != RelativeMove.GRIPPER_HOLD:
+                    self._key_grip_req = int(msg.gripper)
+                return
             if self.grip_velocity:
                 # Each message is a direction; HOLD (e.g. an arm key) stops the gripper
                 self._set_grip_dir(int(np.sign(msg.gripper)))
             elif self.gripper and msg.gripper != RelativeMove.GRIPPER_HOLD:
                 self._request_gripper(GRIPPER_OPEN if msg.gripper == RelativeMove.GRIPPER_OPEN
                                       else GRIPPER_CLOSED)
-            if np.any(vel != 0.0) or msg.gripper != RelativeMove.GRIPPER_HOLD:
-                self._teleop_started.set()
         self._set_cmd(vel)
 
     def _joint_cb(self, msg):
@@ -498,28 +520,56 @@ class StretchHardwareEnv(Node):
             (``info['action']`` is the command in effect: gripper binarized in
             latch mode, the commanded ``g`` in velocity mode)
         """
-        if action is not None and self._mode == 'policy':
-            a = np.clip(action, self.action_space.low, self.action_space.high).astype(np.float32)
-            n = self.n_axes
-            if self.grip_velocity:
-                with self._lock:   # inside the deadband stops the gripper; g is recorded as commanded
-                    self._set_grip_dir(np.sign(a[n]) if abs(a[n]) > self.grip_threshold else 0, g=a[n])
-            elif self.gripper and abs(a[n]) > self.grip_threshold:
-                with self._lock:
-                    self._request_gripper(GRIPPER_OPEN if a[n] > 0 else GRIPPER_CLOSED)
-            self._set_cmd(a[:n])
+        if self._mode == 'teleop':
+            self._apply_action(self._key_action())
+            with self._lock:
+                self._step_action = self._applied_action()
+        elif action is not None and self._mode == 'policy':
+            self._apply_action(action)
         return self._get_observation(), 0.0, False, False, self._info()
 
+    def _apply_action(self, action):
+        """Switch to ``action`` (clipped) and publish it now; it runs until the next one. No lock held."""
+        a = np.clip(action, self.action_space.low, self.action_space.high).astype(np.float32)
+        n = self.n_axes
+        if self.grip_velocity:
+            with self._lock:   # inside the deadband stops the gripper; g is recorded as commanded
+                self._set_grip_dir(np.sign(a[n]) if abs(a[n]) > self.grip_threshold else 0, g=a[n])
+        elif self.gripper and abs(a[n]) > self.grip_threshold:
+            with self._lock:
+                self._request_gripper(GRIPPER_OPEN if a[n] > 0 else GRIPPER_CLOSED)
+        self._set_cmd(a[:n])
+
+    def _key_action(self):
+        """
+        'teleop': the latest keyboard command as a policy action (gripper +-max_speed or 0), zero once it is older
+        than ``teleop_hold``. Latch mode uses any gripper key pressed since the last step, so a tap isn't lost.
+        """
+        with self._lock:
+            fresh = time.monotonic() - self._key_time <= self.teleop_hold
+            a = list(self._key_vel if fresh else np.zeros(self.n_axes, dtype=np.float32))
+            if self.gripper:
+                g = (self._key_grip if fresh else 0) if self.grip_velocity else self._key_grip_req
+                a.append(float(np.sign(g)) * self.max_speed)
+            self._key_grip_req = 0
+        return np.asarray(a, dtype=np.float32)
+
     def set_mode(self, mode):
-        """``'policy'``: step() drives the arm. ``'teleop'``: the keyboard does. Stops the arm."""
+        """
+        ``'policy'``: step() sends its action. ``'teleop'``: step() sends the latest keyboard command (recording).
+        ``'teleop_free'``: the keyboard drives directly, message by message. Stops the arm.
+        """
         if mode not in self.MODES:
             raise ValueError(f'mode must be one of {self.MODES}, got {mode!r}')
         with self._lock:
             self._mode = mode
             self._teleop_started.clear()
             self._set_grip_dir(0)
+            self._key_vel = np.zeros(self.n_axes, dtype=np.float32)
+            self._key_grip, self._key_time, self._key_grip_req = 0, -np.inf, 0
+            self._step_action = None
         self._set_cmd(np.zeros(self.n_axes))
-        if mode == 'teleop':
+        if mode != 'policy':
             self.get_logger().info('*** TELEOP: drive with the keyboard teleop '
                                    '(the rollout starts at the first key press) ***')
         return mode
@@ -532,13 +582,16 @@ class StretchHardwareEnv(Node):
         """
         Time-averaged velocity published since the last call (gripper: target
         now in latch mode, time-averaged direction in velocity mode), in action
-        format; resets the average.
+        format; resets the average. In ``'teleop'`` mode: exactly the action the
+        last ``step`` sent (it ran the whole period), unless max_hold cut it short.
         """
         with self._lock:
             self._integrate(time.monotonic())
             vel = self._acc / self._acc_dt if self._acc_dt > 0 else self._pub_vel
             self._acc[:] = 0.0
             self._acc_dt = 0.0
+            if self._mode == 'teleop' and self._step_action is not None:
+                return self._step_action.copy()
             a = list(vel)
             if self.gripper and not self.grip_velocity:
                 a.append(self._grip_target * self.max_speed)

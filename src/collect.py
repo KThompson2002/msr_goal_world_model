@@ -20,8 +20,9 @@ ends; re-running with the same ``--library`` appends to it.
 Sources (where the actions come from):
 
 - ``teleop`` -- the keyboard teleop drives; each episode starts at the first
-  key press. The action for frame k is the command averaged over its period
-  (``take_applied``), filled in at frame k+1.
+  key press. Each step sends the latest key command exactly like a model
+  action (right after the frame, held for the period), so the action for
+  frame k is what was sent (``take_applied``, filled in at frame k+1).
 - ``scan``   -- one raster-scan set (``scan:`` block of the config) per
   episode; ``--start-set`` picks the first set.
 - ``random`` -- uniform random actions.

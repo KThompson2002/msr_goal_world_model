@@ -601,6 +601,13 @@ class Evaluator():
         trainer.reset_goal_sequence()
         trainer.select_rollout_goal(first_frame, obs, first_state)
         goal_idx = []
+        # eval_objective action_replay: send the selected goal sequence's demo actions open-loop, one per control
+        # period (the n_sent-th action sent), then stop; the model still filters the frames for the video
+        replay = getattr(trainer, 'obj_fun', None) == 'action_replay'
+        n_sent = 0
+        if replay:
+            n_demo = len(trainer.replay_actions())
+            print(f"[replay] replaying {n_demo} actions of {trainer.goal_sequence_path.name}")
 
         saved_state = torch.zeros((max_steps, 3 + A + 1), device='cpu')
         true_frames, recon_frames, pred_sequences = [], [], []
@@ -615,14 +622,21 @@ class Evaluator():
                 with torch.no_grad():
                     # State the next action starts from: after the running action, before frame k is seen
                     h_p, _, z_p, _ = model.img_step(h, z, in_flight, sample=False)
-                    mu, costs, sigma = trainer.plan(h_p, z_p, mu=mu, sigma=sigma)
-                cem_times.append(time.time() - tic)
-                act = mu[0].clone()
-                plan = mu.clone()
-                mu[:-1] = mu[1:].clone()
-                mu[-1] = trainer.init_control[0]
-                sigma[:-1] = sigma[1:].clone()
-                sigma[-1] = trainer.sigma_init
+                    if not replay:
+                        mu, costs, sigma = trainer.plan(h_p, z_p, mu=mu, sigma=sigma)
+                if replay:
+                    plan = trainer.replay_plan(n_sent, max(n_pred, 1))
+                    costs = torch.full((1,), float('nan'))
+                    if n_sent == n_demo:
+                        print(f"[replay] demo actions done at step {step_idx}; the arm stays still")
+                else:
+                    cem_times.append(time.time() - tic)
+                    plan = mu.clone()
+                    mu[:-1] = mu[1:].clone()
+                    mu[-1] = trainer.init_control[0]
+                    sigma[:-1] = sigma[1:].clone()
+                    sigma[-1] = trainer.sigma_init
+                act = plan[0].clone()
 
                 if tick is not None:
                     time.sleep(max(0.0, tick + trainer.control_period - time.time()))
@@ -636,6 +650,7 @@ class Evaluator():
                     restart = True
                     continue
                 obs, rew, _, _, info = env.step(act.cpu().numpy())
+                n_sent += 1
                 now = time.time()
                 if last_send is not None:
                     periods.append(now - last_send)

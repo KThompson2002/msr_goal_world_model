@@ -1045,7 +1045,11 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
         self.eval_goal_path = self.closed_cfg.get('eval_goal_path')
         self.eval_objective = self.closed_cfg.get('eval_objective', 'goal')
         if self.eval_goal_path:
-            goal_objectives = ('goal', 'goal_mse', *self.MIXED_OBJECTIVES)
+            # action_replay: replay the selected goal sequence's demo actions (actions.json) open-loop
+            goal_objectives = ('goal', 'goal_mse', *self.MIXED_OBJECTIVES, 'action_replay')
+            if self.eval_objective == 'action_replay' and not getattr(self, 'supports_action_replay', False):
+                raise NotImplementedError('closed_loop.eval_objective action_replay is implemented for the Dreamer '
+                                          'model only (DreamerHardwareTrainer)')
             if self.eval_objective not in goal_objectives:
                 raise ValueError(f"closed_loop.eval_objective must be {' | '.join(goal_objectives)}, "
                                  f"got '{self.eval_objective}'")
@@ -1243,6 +1247,7 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
     def _load_goal_sequence(self, goal_file):
         """Load one goal or goal sequence (an existing path) as the planner's target; see :meth:`_load_goal`."""
         self.goal_sequence = [self._read_goal(f) for f in self._goal_files(goal_file)]
+        self.goal_sequence_path = Path(goal_file)   # its actions.json, if any, is what action_replay sends
 
         # When a goal counts as reached (only used with more than one goal)
         self.goal_reached_by = self.closed_cfg.get('goal_reached_by', 'ee')
@@ -1454,7 +1459,8 @@ class ClosedLoopHardwareTrainer(ClosedLoopInformativeTrainer):
                   'goal_reached_steps', 'goal_ee_fields', 'goal_log', 'goal_events', 'goal_idx',
                   '_goal_hits', '_goal_d0', 'goal_image', 'goal_ee_pos', '_goal_x', '_goal_c',
                   'mu_goal', 'log_var_goal', 'goal_recon',
-                  'goal_collection', 'goal_select', '_goal_select_pending', '_goal_initials')
+                  'goal_collection', 'goal_select', '_goal_select_pending', '_goal_initials',
+                  'goal_sequence_path')
 
     @contextmanager
     def eval_goals(self):

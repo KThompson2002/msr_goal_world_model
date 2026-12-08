@@ -269,7 +269,7 @@ class RemoteHardwareEnv:
         return decode_png(self._call('render', timeout=10.0, native=True))
 
     def set_mode(self, mode):
-        """``'policy'`` or ``'teleop'`` (see ``StretchHardwareEnv.set_mode``)."""
+        """``'policy'``, ``'teleop'`` or ``'teleop_free'`` (see ``StretchHardwareEnv.set_mode``)."""
         return self._call('set_mode', timeout=10.0, mode=mode)
 
     def wait_for_teleop(self, timeout):
