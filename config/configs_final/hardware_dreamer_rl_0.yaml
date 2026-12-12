@@ -1,0 +1,143 @@
+# Online RL on the robot, drawer task, with a measured reward. Saves to runs/hardware/hardware_dreamer_10.
+#
+# Starts from the world model of hardware_dreamer_3 (CEM informative exploration on stretch_drawer_v2): its
+# checkpoint.pt weights via train.warm_start_path, with a new reward head r(h, z). The buffer holds the drawer
+# teleop episodes, then hardware_dreamer_3's 1000 exploration steps (closed_loop.import_runs).
+#
+# Reward (src/edge_reward.py): how far a drawer is pulled out, measured from the drawer's edge in the native camera
+# frames, plus a small bonus for the gripper being near the handle; target any = whichever drawer is open more.
+# Calibrated once from the teleop demos: python -m src.calibrate_drawer (writes config/drawer_calibration.yaml and
+# diagnostics in runs/drawer_calibration). The demos are labelled at startup, the imported steps from their 64x64
+# frames, and each rollout after it ends.
+#
+# Each epoch trains the world model and reward head on the buffer, then runs one rollout that CEM plans to maximise
+# the predicted reward over the horizon. Before each rollout the trainer waits for Enter so the drawers can be shut.
+# Every rollout's native frames are saved to runs/hardware/hardware_dreamer_10/rollout_library (an episode library:
+# list it under data.libraries to train on it later). The eval every 10 epochs and at the end is the deployed policy:
+# CEM on the reward head, stopped once the predicted reward stays above reward.stop_threshold.
+#
+# Run: python -m src.main --config configs_final/hardware_dreamer_rl_0
+# Deploy / eval the finished run: add train.load_path: runs/hardware/hardware_dreamer_10 and train.eval_only: True.
+seed: 10                          # run directory hardware_dreamer_10 (name = config prefix + seed)
+vae:
+  enc_latent_size: 256
+  enc_kernel_size: 3
+  dec_kernel_size: 4
+  stride: 2
+  pad: 1
+  conditional: False                # Dreamer: robot state goes in trans.proprio_obs_fields, not a CVAE condition
+  min_std: 0.1
+loss:
+  loss_type: dreamer
+  beta: 1.0
+  free_nats: 1.0
+  kl_balance_mix: 0.8
+  recon_scale: 1.0
+  goal_scale: 1.0
+  proprio_scale: 1.0
+  kld_anneal_mode: const
+  reward_scale: 10.0                # reward head loss (labels in [0, 1]); its gradient also shapes the latent
+trans:
+  model: dreamer
+  stochastic_size: 30
+  deterministic_size: 200
+  hidden_size: 200
+  past_length: 1                    # no windows; sequence length is train.seq_len
+  pred_length: 1
+  alpha: !!float 3e-4
+  adam_eps: !!float 1e-5
+  weight_decay: !!float 1e-6
+  control_size: 3                   # [dy, dz, gripper]
+  proprio_obs_fields: [0, 1, 2, 3]  # EE x, y, z, finger
+  proprio_low: [-0.1, -0.9, 0.825, -0.02]   # x is held at about -0.026 by the yz plane; y, z: CBF box
+  proprio_high: [0.05, -0.4, 1.3, 0.42]
+  reward_head: True                 # r(h, z), trained on the reward labels
+  reward_grad: True                 # its gradient trains the world model too (the drawer is only in the image)
+data:
+  libraries:
+    - name: stretch_drawer_v2       # 10 teleop episodes x 100 steps
+  image_size: 64                    # keep = hardware.image_size: the control loop sees 64x64 render() frames
+  crop: null                        # keep null for the same reason
+  interpolation: linear             # linear matches env.render()
+  frame_skip: 1
+  test_fraction: 0.0                # every episode goes in the buffer
+train:
+  dataset: hardware_stretch_drawer_v2
+  batch_size: 16                    # sequences per update
+  seq_len: 32                       # steps per sequence
+  grad_clip: 100.0
+  context: 5                        # filtered steps before the open-loop prediction in train_pred.png
+  num_epochs: 15                    # 15 RL rollouts (~25 s each, plus labelling and resets)
+  device: cuda:0
+  render: False
+  save: True
+  eval: True
+  plot_freq: 10000
+  train_ratio: 0.9
+  checkpoint_freq: 10
+  resume: False            # continue a stopped run with load_path + resume: True
+  # Trained world model to start from (its checkpoint.pt weights; the reward head starts fresh)
+  warm_start_path: /home/lea1212/FinalProject/data4worldmodels/runs/hardware/hardware_dreamer_3
+closed_loop:
+  closed_loop: True
+  policy: hardware
+  # Training rollouts
+  objective: reward                 # maximise sum_k cem_gamma^k r(h_k, z_k) over the plan horizon
+  cem_gamma: 0.95
+  epochs_warmup: 9999               # the epoch whose rollout is random; never here (CEM from the first rollout)
+  num_batches: 50                   # updates per epoch (fewer: the first labels are few, the head overfits)
+  num_rollout_steps: 100            # 25 s per rollout
+  buffer_capacity: 4000             # steps
+  demo_every: 10                    # re-adds a drawer demo every 10 epochs, so rollouts don't push them all out
+  demo_sources: [teleop]
+  import_runs:                      # earlier online runs whose rollout steps join the buffer (after the library)
+    - /home/lea1212/FinalProject/data4worldmodels/runs/hardware/hardware_dreamer_3
+  save_native: True                 # every rollout's native frames -> run_path/rollout_library (episode library)
+  # Eval rollouts: the deployed policy (CEM on the reward head, stop rule in reward:)
+  eval_objective: reward
+  eval_num_rollout_steps: 100
+  eval_videos: [full, simple]
+  simple: True
+  with_wrist: False
+  # CEM (both)
+  hardware: True
+  plan_horizon: 16
+  samples: 80
+  elite_frac: 0.1
+  iters: 4
+  init_control: random
+  sigma_init: 0.05
+  sigma_min: 0.01
+  alpha: 0.2
+hardware:
+  robot: stretch           # trainer on the GPU server; src/env_server.py on the laptop
+  plane: yz
+  start_z_range: [0.89, 1.18]   # m; random start height of every rollout and eval (the demos started in this range)
+  control_period: 0.25
+  max_hold: 0.5
+  max_speed: 0.05
+  publish_hz: 20.0
+  camera: /dev/video2
+  image_size: 64
+  log_states: True
+  gripper: True
+  gripper_dwell: 1.0
+  gripper_settle: 1.0
+  gripper_deadband: 0.0
+  gripper_mode: velocity
+  host: 127.0.0.1
+  port: 6000
+reward:
+  backend: edge                     # edge: measured drawer opening (src/edge_reward.py) | vlm (src/vlm_reward.py)
+  calibration: config/drawer_calibration.yaml   # python -m src.calibrate_drawer
+  target: any                       # top | bottom | any (the drawer that is open more)
+  reach_weight: 0.2                 # r = (opening + w * reach) / (1 + w): holding a shut handle 0.17, open 1
+  reach_scale: 0.3                  # m: reach is 0 this far from the handle
+  max_gap: 3                        # steps: unread gaps up to this are interpolated
+  label_library: True               # label the data.libraries episodes at startup
+  label_imports: True               # label closed_loop.import_runs steps from their 64x64 frames
+  info_bonus: 0.0                   # > 0: add info_gain to the CEM score (exploration bonus)
+  wait_for_reset: True              # wait for Enter before each rollout and eval (shut the drawers)
+  stop_threshold: 0.9               # eval / deployment: stop once the predicted reward is at least this
+  stop_steps: 2                     # ... for this many steps in a row
+  success_opening: 0.9              # eval: success if the final measured opening is at least this

@@ -22,6 +22,7 @@ DEFAULT_SCAN_CFG = {
     'gripper': 'closed',      # open | closed | alternate_sets (only with hardware.gripper)
     'teleop_demos': 0,        # keyboard-teleop demos recorded after the scan sets
     'teleop_demo_steps': 100, # frames per teleop demo
+    'teleop_goal_every': 0.0, # >0: each teleop demo also saves a goal every this many s (data/goals/<dataset>/demo_NN/)
 }
 GRIPPER_SCHEDULES = ('open', 'closed', 'alternate_sets')
 GRIPPER_SETTLE_SEC = 1.5   # wait after setting a set's gripper state, before its sweeps
@@ -42,7 +43,7 @@ def set_gripper_state(env, g, action_dim, hw_cfg=None, resend_sec=0.1):
     if hw_cfg.get('gripper_mode', 'latch') == 'velocity':
         seconds = max(GRIPPER_SETTLE_SEC, float(hw_cfg.get('gripper_settle', GRIPPER_SETTLE_SEC)))
     pre = np.zeros(action_dim, dtype=np.float32)
-    pre[2] = g
+    pre[-1] = g   # the gripper is always the last action component
     end = time.time() + seconds
     while time.time() < end:
         env.step(pre)
@@ -60,11 +61,14 @@ def set_theta_deg(set_idx, cfg):
     return cfg['angle_start_deg'] + cfg['angle_step_deg'] * set_idx
 
 
-def build_set_actions(set_idx, cfg, action_dim=2, gripper_scale=0.0):
+def build_set_actions(set_idx, cfg, action_dim=2, gripper_scale=0.0, n_axes=2):
     """
-    Actions for one set: alternating sweeps at the set's tilt. With
-    ``action_dim == 3`` a constant gripper component (+-``gripper_scale``,
-    open/closed per ``cfg['gripper']``) is appended.
+    Actions for one set: alternating sweeps at the set's tilt. ``n_axes`` is
+    the number of arm velocity components (2 for a plane, 1 for a line); with
+    ``action_dim > n_axes`` a constant gripper component (+-``gripper_scale``,
+    open/closed per ``cfg['gripper']``) is appended. On a line there is no
+    tilt: each sweep runs the full ``speed`` along the one axis (the sets then
+    differ only in their gripper state, and ``progress_axis`` is unused).
     """
     theta = np.deg2rad(set_theta_deg(set_idx, cfg))
     p_axis = int(cfg['progress_axis'])
@@ -75,9 +79,12 @@ def build_set_actions(set_idx, cfg, action_dim=2, gripper_scale=0.0):
     for sweep_idx in range(int(cfg['sweeps_per_set'])):
         sweep_sign = cfg['sweep_first_sign'] * (1.0 if sweep_idx % 2 == 0 else -1.0)
         act = np.zeros(action_dim, dtype=np.float32)
-        act[p_axis] = cfg['speed'] * cfg['progress_sign'] * np.sin(theta)
-        act[1 - p_axis] = cfg['speed'] * sweep_sign * np.cos(theta)
-        if action_dim == 3:
-            act[2] = -gripper_scale if closed else gripper_scale
+        if n_axes == 1:
+            act[0] = cfg['speed'] * sweep_sign
+        else:
+            act[p_axis] = cfg['speed'] * cfg['progress_sign'] * np.sin(theta)
+            act[1 - p_axis] = cfg['speed'] * sweep_sign * np.cos(theta)
+        if action_dim > n_axes:
+            act[n_axes] = -gripper_scale if closed else gripper_scale
         actions += [act] * int(cfg['steps_per_sweep'])
     return actions

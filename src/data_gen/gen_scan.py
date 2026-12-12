@@ -75,7 +75,7 @@ from src.state_log import StateLog, log_states_enabled
 
 
 def record_teleop_demo(env, demo_idx, num_demos, num_steps, period, dataset_name,
-                       push, state_log=None, rollout=0):
+                       push, state_log=None, rollout=0, goals=None):
     """
     Record one keyboard-teleop demo of ``num_steps`` frames into the dataset.
 
@@ -83,7 +83,9 @@ def record_teleop_demo(env, demo_idx, num_demos, num_steps, period, dataset_name
     first key press. Paced like the scan. The action for frame k is the
     command averaged over its period (``env.take_applied()``), known only at
     frame k+1, so it's filled in one step late; ``push`` never uses the
-    newest action, so every window it stores is complete.
+    newest action, so every window it stores is complete. ``goals``: a
+    :class:`src.make_goal.GoalSnapshotter` offered every frame (the frames
+    ``env.render()`` gives the dataset, not native ones).
     """
     env.set_mode('teleop')
     print(f"\n*** TELEOP demo {demo_idx + 1}/{num_demos}: drive with the keyboard teleop on "
@@ -107,6 +109,8 @@ def record_teleop_demo(env, demo_idx, num_demos, num_steps, period, dataset_name
                 state_log.set_last_action(applied)
             obs, _, _, _, info = env.step(None)   # read the state; the keyboard drives
             last_send = time.time()
+            if goals is not None:
+                goals.offer(raw, obs, info, t=last_send)
             if state_log is not None:
                 # placeholder action until the next frame
                 state_log.add(raw, obs, info['action'], epoch=-1, rollout=rollout, step=step_idx,
@@ -172,11 +176,13 @@ def generate_scan_dataset(scan_cfg, dataset_name, past_length=3, pred_length=3, 
             # action means the same here as in training. frame_buffer[k] is
             # captured right before act_buffer[k] starts.
             frame_buffer, act_buffer = [], []
-            plan = build_set_actions(set_idx, cfg, action_dim, float(env.action_space.high[-1]))
-            if action_dim == 3:
+            n_axes = getattr(env, 'n_axes', 2)   # 1 on a cbf_filter line (plane: y | z)
+            plan = build_set_actions(set_idx, cfg, action_dim, float(env.action_space.high[-1]),
+                                     n_axes=n_axes)
+            if action_dim > n_axes:
                 # Homing reopens the gripper: set this set's gripper state before
                 # the sweeps so no frame shows it mid-motion
-                set_gripper_state(env, plan[0][2], action_dim, hw_cfg)
+                set_gripper_state(env, plan[0][-1], action_dim, hw_cfg)
             last_send = None
             for step_idx, act in enumerate(tqdm(plan, desc=f"Scan set {set_idx + 1}/{num_sets}")):
                 if last_send is not None:
@@ -202,9 +208,18 @@ def generate_scan_dataset(scan_cfg, dataset_name, past_length=3, pred_length=3, 
                 time.sleep(float(cfg['pause_sec']))
 
         for demo_idx in range(num_demos):
+            goals = None
+            if float(cfg['teleop_goal_every']) > 0:
+                from src.make_goal import GoalSnapshotter
+                goals = GoalSnapshotter(float(cfg['teleop_goal_every']),
+                                        {'source': 'scan_teleop_demo', 'dataset': dataset_name,
+                                         'demo': demo_idx, 'camera': (hw_cfg or {}).get('camera'),
+                                         'plane': getattr(env, 'plane', None)})
             record_teleop_demo(env, demo_idx, num_demos, int(cfg['teleop_demo_steps']),
                                period, dataset_name, push, state_log,
-                               rollout=num_sets + demo_idx)
+                               rollout=num_sets + demo_idx, goals=goals)
+            if goals is not None:
+                goals.save(DATA_PATH / 'goals' / dataset_name / f'demo_{demo_idx:02d}')
             if state_log is not None:
                 state_log.save(dataset_dir / f"{dataset_name}_state_log.pt")
             env.reset()   # the next demo's wait for a key press is the repositioning break

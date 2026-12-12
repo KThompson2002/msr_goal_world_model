@@ -73,8 +73,9 @@ closed_loop:
   eval_teleop: True                 # the keyboard drives the eval rollout; plots measured pixel / goal KL
   objective: pixel                  # unused with eval_teleop
   goal_path: hold_cup_goal          # data/goals/hold_cup_goal.npz, or a goal directory (sequence); omit for pixel only
-  # goal_reached_by: ee             # goal sequence only: ee (m) | kl
-  # goal_reached_threshold: 0.03
+  # goal_reached_by: ee             # goal sequence only: ee (m) | kl | mu_ratio (|mu_goal - mu_t| / |mu_next - mu_t|)
+  #                                 #   | mu_progress (/ |mu_goal - mu_set|) | half_gap (/ |mu_prev_goal - mu_goal|)
+  # goal_reached_threshold: 0.03    # mu_ratio / mu_progress / half_gap default to 0.5
   # goal_reached_steps: 2
   eval_num_rollout_steps: 80        # 80 x 0.25 s = 20 s of driving
   epochs_warmup: 0
